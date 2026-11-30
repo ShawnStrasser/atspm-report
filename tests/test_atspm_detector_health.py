@@ -492,8 +492,8 @@ def test_stored_minutes_make_a_detector_alert_sooner():
 
 def test_report_includes_the_new_section():
     result = ReportGenerator({'verbosity': 0}).generate(signals=SIGNALS, atspm_detector_findings=_recent_findings())
-    # Region 1 has faults; Region 2 only a lane closure, which is no reason for a report.
-    assert set(result['reports']) == {'Region 1', 'All Regions'}
+    # Region 1 has faults; Region 2 only a lane closure, which still gets a report: only an empty one is skipped.
+    assert set(result['reports']) == {'Region 1', 'Region 2', 'All Regions'}
     assert result['reports']['Region 1'].getvalue().startswith(b'%PDF')
 
 

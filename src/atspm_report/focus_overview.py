@@ -16,6 +16,7 @@ weekends apart), leaving out first the days least like the others: a fault on on
 """
 
 import math
+import re
 
 import matplotlib.dates as mdates
 import matplotlib.ticker as mtick
@@ -136,6 +137,26 @@ def measure(kind: str, data: pd.DataFrame, phases) -> pd.Series:
     if kind == GREEN:
         return sums['Total']
     return sums['MaxOut'] / sums['Total'].where(sums['Total'] > 0)
+
+
+def went_words(reason: str) -> str:
+    """Where a closed lane's traffic went, from its finding ('... moved to det 24 (P8), det 23 (Ph8)'): 'det 24, 23 (phase 8)'."""
+    moved = re.findall(r'det (\d+)(?: \(Ph?(\d+)\))?', reason.split('moved to', 1)[-1])
+    phases = {phase for _, phase in moved}
+    if len(phases) == 1 and '' not in phases:
+        return f"det {', '.join(number for number, _ in moved)} (phase {phases.pop()})"
+    return ', '.join(f"det {number}" + (f" (phase {phase})" if phase else '') for number, phase in moved)
+
+
+def count_by_hour(series: pd.Series, start, end, missing_hourly: pd.DataFrame, device) -> pd.Series:
+    """A count by hour (greens) from its first hour, or start when that is earlier, to end: an hour without a row is 0,
+    never a blank; only the hours the signal sent no data (no_data_hours) stay blank."""
+    first = min(series.index.min(), pd.Timestamp(start)) if not series.empty else pd.Timestamp(start)
+    hours = pd.date_range(first, end, freq='h', inclusive='left')
+    filled = series.reindex(hours, fill_value=0).astype(float)
+    for a, b in no_data_hours(missing_hourly, device, first, end):
+        filled[(hours >= a) & (hours < b)] = np.nan
+    return filled
 
 
 def normal_range(hourly: pd.Series, start, end) -> pd.DataFrame:

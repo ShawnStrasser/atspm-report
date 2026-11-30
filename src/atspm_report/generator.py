@@ -27,6 +27,7 @@ from .focus_overview import (
     NO_WAIT as OVERVIEW_NO_WAIT,
     PANEL_TITLES as OVERVIEW_TITLES,
     WAIT as OVERVIEW_WAIT,
+    count_by_hour,
     create_focus_overview,
     fault_rows,
     hourly_cycles,
@@ -1758,7 +1759,9 @@ class ReportGenerator:
         # Greens by hour of the Signal Focus signals and the signals with a flagged button, from far enough back for the
         # overview's normal range: the overview's max outs and greens, and the ped charts' cycles.
         ped_devices = sorted(set(ped_rows['DeviceId'].astype(str)).union(*focus_hidden.values())) if not ped_rows.empty else []
-        overview_devices = sorted(set(ped_devices).union(*focus_hidden.values()))
+        # The lane closure charts show the closed phase's greens too.
+        closure_devices = set(atspm_charted['closure']['DeviceId'].astype(str)) if atspm_charted['closure'] is not None else set()
+        overview_devices = sorted(set(ped_devices).union(closure_devices, *focus_hidden.values()))
         term_hourly, ped_cycles = None, None
         if overview_devices and not _is_empty(terminations):
             reach_end = atspm_window[1] if atspm_window is not None else today
@@ -1788,8 +1791,9 @@ class ReportGenerator:
                 return []
             devices = chosen['DeviceId'].astype(str).unique().tolist()
             counts = chart_counts[chart_counts['DeviceId'].isin(devices)]
+            greens = {'phase_greens': term_hourly, 'missing_hourly': hourly_data.get('missing_hourly')} if key == 'closure' else {}
             return create_atspm_detector_health_plots(chosen, signals, figures or num_figures, counts, atspm_info,
-                                                      window=atspm_window, kind=kind, exclude=focus_hidden)
+                                                      window=atspm_window, kind=kind, exclude=focus_hidden, **greens)
         def ped_figures_for(key, figures=None):
             chosen = operational(ped_charted[key])
             if chosen is None or _is_empty(ped_press_counts):
@@ -2097,6 +2101,8 @@ class ReportGenerator:
                 series = overview_measure(kind, data, wanted_phases)
                 if series.empty:
                     continue
+                if kind == OVERVIEW_GREEN:
+                    series = count_by_hour(series, start, end, hourly_data.get('missing_hourly'), device)
                 # Wait is measured from a call to its green: with no calls logged (every detector down) there is none to show.
                 panels.append({'kind': kind, 'series': series, 'band': normal_range(series, start, end), 'phases': list(wanted_phases),
                                'title': f"{OVERVIEW_TITLES[kind]} ({overview_phase_words(wanted_phases, all_phases)})",

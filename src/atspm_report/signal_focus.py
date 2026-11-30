@@ -35,6 +35,7 @@ signal leaves their tables too.
 
 import json
 import math
+import re
 
 import pandas as pd
 
@@ -42,7 +43,7 @@ from .alarm_processing import FLASH_EVENT_CLASSES, FLASH_INPUT_WORDS, URGENT_FLA
 from .coordination_holding import CATEGORY as HOLDING_CATEGORY, URGENT, REVIEW
 from .atspm_detector_health import ALERT_TYPE, FAULT_STATUSES, PED, VEHICLE
 from .detector_triage import FAULT_KINDS, KIND_WORDS, OTHER_PHASES, PED_KINDS, SERVICE_LOST
-from .focus_overview import phase_words
+from .focus_overview import phase_words, went_words
 from .health_story import HEADINGS, SILENT_LABELS, _kinds, _when
 from .preempt_cascade import DIRECTION_BUS_INTERRUPTED, DIRECTION_FALSE_CALLS, SECTION_RAIL, SECTION_TSP
 from .table_generation import ONGOING_SINCE_COLUMN, _format_conflict_pair, _format_clearance_movement
@@ -655,7 +656,19 @@ def _information(health) -> dict:
     rows = health[health['Status'].isin(words)]
     lines = {}
     for device, group in rows.groupby('DeviceId', sort=False):
-        lines[device] = [words[status].format(_numbers(items['Detector'])) for status, items in group.groupby('Status', sort=False)]
+        lines[device] = []
+        for status, items in group.groupby('Status', sort=False):
+            if status != 'lane_closure' or 'Reason' not in items:
+                lines[device].append(words[status].format(_numbers(items['Detector'])))
+                continue
+            # A lane closure: its detectors by time, with where the traffic went (the lane closure chart tells the rest).
+            closed = {}
+            for _, row in items.iterrows():
+                first = re.sub(r'^det \d+: ', '', str(row['Reason'])).split(' - ', 1)[-1].split('; ')[0]
+                span = re.search(r'\w{3} \d{2}:\d{2}-\w{3} \d{2}:\d{2}', first)
+                what = (f" {span.group(0)}" if span else '') + (f", traffic moved to {went_words(first)}" if 'moved to' in first else '')
+                closed.setdefault(what, []).append(row['Detector'])
+            lines[device] += [f"Det {_numbers(dets)} lane closed{what}" for what, dets in closed.items()]
     return lines
 
 

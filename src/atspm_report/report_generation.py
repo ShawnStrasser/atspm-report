@@ -955,7 +955,8 @@ def _generate_pdf_report(
         content.append(Spacer(1, 0.2*inch))
 
         # Joke section comes first in the report body.
-        content.append(Paragraph(joke_title, styles['SectionHeading']))
+        joke_heading = Paragraph(joke_title, styles['SectionHeading'])
+        content.append(joke_heading)
         content.append(Paragraph(joke_text, styles['Normal']))
         content.append(Spacer(1, 0.3*inch))
 
@@ -1485,16 +1486,12 @@ def _generate_pdf_report(
             ongoing_content.extend(_chart_flowables(region_ongoing_atspm_ped_figures, **atspm_chart))
 
         # Sections: Emergency Vehicle Preempt, TSP and Rail, toward the end of the report, before the data loss sections.
-        region_preempt_any = False
-        region_preempt_ongoing_any = False
         for section, heading, ongoing_title, trend_header in PREEMPT_SECTION_TEXT:
             rows, total = _preempt_rows(preempt_alerts_df, signals_df, region, max_table_rows, section)
             ongoing_rows, total_ongoing = _preempt_rows(
                 ongoing_alerts.get('preempts'), signals_df, region, rotated_limit, section)
             total_ongoing = _waiting_total(ongoing_waiting, 'preempts', total_ongoing,
                                            lambda frame: _preempt_rows(frame, signals_df, region, 1, section))
-            region_preempt_any = region_preempt_any or not rows.empty
-            region_preempt_ongoing_any = region_preempt_ongoing_any or not ongoing_rows.empty
             if not rows.empty:
                 content.append(Paragraph(heading, styles['SectionHeading']))
                 content.append(Spacer(1, 0.1*inch))
@@ -1533,19 +1530,15 @@ def _generate_pdf_report(
                                    + _coordination_group_flowables(ongoing_coordination_groups, styles))
 
         # Sections: checks on atspm's per-phase measures (each off unless switched on). Signal Focus does not tell these.
-        measure_any = False
         for title, rows, total, ongoing_rows, total_ongoing in _measure_sections(
                 measure_alerts, ongoing_alerts, all_signals_df, region, max_table_rows, rotated_limit,
                 waiting=ongoing_waiting):
             if not rows.empty:
-                measure_any = True
                 content.append(Paragraph(title, styles['SectionHeading']))
                 content.append(Spacer(1, 0.1*inch))
                 content.extend(create_reportlab_table(rows, title, styles, total_count=total, max_rows=max_table_rows,
                                                       include_trend=False))
                 content.append(Spacer(1, 0.3*inch))
-            if not ongoing_rows.empty:
-                measure_any = True
             ongoing_content.extend(_ongoing_section(title, ongoing_rows, total_ongoing, styles, max_table_rows))
 
         # Section: Missing Data - Changed to a single header
@@ -1624,37 +1617,6 @@ def _generate_pdf_report(
             region_system_outages_ongoing_rows = pd.DataFrame()
             total_system_outages_ongoing = 0
 
-        # A region earns a report when it has anything to say, new or ongoing.
-        region_has_alerts = any([
-            not region_focus_rows.empty,
-            region_phase_figures,
-            region_missing_data_figures,
-            region_phase_skip_figures,
-            not region_phase_skip_rows.empty,
-            not region_clearance_rows.empty,
-            not region_overlap_dual_rows.empty,
-            not region_general_phase_rows.empty,
-            not region_overlap_conflict_rows.empty,
-            region_preempt_any,
-            # Lane closures, plan changes and ped set-up issues ride along but are no reason to send a report.
-            not region_atspm_fault_rows.empty,
-            not region_ped_fault_rows.empty,
-            not region_system_outages.empty,
-            not region_maxout_ongoing_rows.empty,
-            not region_missing_data_ongoing_rows.empty,
-            not region_phase_skip_ongoing_rows.empty,
-            not region_clearance_ongoing_rows.empty,
-            not region_general_phase_ongoing_rows.empty,
-            not region_overlap_conflict_ongoing_rows.empty,
-            region_preempt_ongoing_any,
-            bool(coordination_groups),
-            bool(ongoing_coordination_groups),
-            measure_any,
-            not region_atspm_fault_ongoing_rows.empty,
-            not region_ped_fault_ongoing_rows.empty,
-            not region_system_outages_ongoing_rows.empty,
-        ])
-
         if data_stopped_at is not None:
             stopped = pd.Timestamp(data_stopped_at)
             content.insert(intro_position, Spacer(1, 0.1*inch))
@@ -1693,11 +1655,10 @@ def _generate_pdf_report(
 
         # Section: Timing Insights, last before the Ongoing Issues: one table per check, each under the user's note, every
         # row with its chart. Signal Focus does not tell these.
-        insight_content, insight_any = _insight_sections(
+        insight_content, _ = _insight_sections(
             insight_alerts, ongoing_alerts.get(timing_insights.ALERT_TYPE), all_signals_df, region, insight_rows,
             insight_figures, ongoing_insight_figures, styles, ongoing_waiting, ongoing_content, new_waiting=insight_waiting)
         content.extend(insight_content)
-        region_has_alerts = region_has_alerts or insight_any
 
         # Every check's ongoing issues, together after all the new alerts.
         content.extend(_ongoing_issues(ongoing_content, styles))
@@ -1709,9 +1670,10 @@ def _generate_pdf_report(
             if isinstance(item, Paragraph) and item.style.name in ('SectionHeading', 'SubsectionHeading'):
                 content.insert(position, CondPageBreak(_heading_room(content, position + 1)))
 
-        # Build the PDF with custom canvas for proper page numbering; a region
-        # with nothing to report gets no PDF, so it is not laid out either.
-        if region_has_alerts:
+        # Build the PDF with custom canvas for proper page numbering. Every region with any section under the joke gets
+        # its report (lane closures and other information too); only an actually empty one gets none.
+        if any(isinstance(item, Paragraph) and item.style.name == 'SectionHeading' and item is not joke_heading
+               for item in content):
             doc.build(content,
                      onFirstPage=header_footer.firstPage,
                      onLaterPages=header_footer.laterPages,

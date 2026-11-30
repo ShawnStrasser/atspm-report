@@ -12,7 +12,8 @@ import math
 import textwrap
 import re
 
-from .focus_overview import _centred, day_time_ticks, walk_share
+from .detector_triage import LOST_RATIO
+from .focus_overview import BAND_COLOR, GREEN, LINE_COLOR, _centred, count_by_hour, day_time_ticks, measure, normal_range, walk_share, went_words
 from .preempt_cascade import DIRECTION_FALSE_CALLS, bus_calls_text
 
 warnings.filterwarnings('ignore', message='More than.*figures have been opened') # default is 20 and thats too low
@@ -1113,6 +1114,29 @@ _ATSPM_STRIP_ROW_H = 0.15
 _ATSPM_OTHER_COLOR = '#c6c6c6'
 
 
+def _closed_hours(alerts: 'pd.DataFrame', hours: 'pd.DatetimeIndex') -> 'np.ndarray':
+    """Which of these hours a lane closure of the alerts (Status lane_closure, Periods) touches."""
+    closed = np.zeros(len(hours), dtype=bool)
+    for periods in alerts.loc[alerts['Status'] == 'lane_closure', 'Periods']:
+        for period in periods if isinstance(periods, (list, tuple, np.ndarray)) else []:
+            start, end = pd.to_datetime(period.get('start'), errors='coerce'), pd.to_datetime(period.get('end'), errors='coerce')
+            if pd.notna(start) and pd.notna(end):
+                closed |= (hours < end) & (hours + pd.Timedelta(hours=1) > start)
+    return closed
+
+
+def _served_words(phase: int, greens: 'pd.Series', band: 'pd.DataFrame') -> str:
+    """Whether a closed phase kept being served in its closed hours: its greens then against its normal range. It stopped
+    when it got LOST_RATIO of the middle of its normal range or less (detector_triage's phase stopped serving)."""
+    hours, got = len(greens), int(greens.sum())
+    spell = f"{got} green{'s' if got != 1 else ''} in {'that hour' if hours == 1 else f'those {hours} hours'}"
+    if band['lo'].isna().any() or band['hi'].isna().any():
+        return f"Phase {phase} got {spell}"
+    lo, hi = int(round(band['lo'].sum())), int(round(band['hi'].sum()))
+    stopped = got <= LOST_RATIO * (lo + hi) / 2
+    return f"Phase {phase} {'stopped being served' if stopped else 'kept being served'} while closed: {spell}, usually {lo}-{hi}"
+
+
 def _atspm_phase_groups(alerts: 'pd.DataFrame', info: 'pd.DataFrame') -> 'pd.DataFrame':
     """The alerts with their detector's phase and function (from info); Phase -1 = no known phase."""
     merged = alerts.merge(info, on=['DeviceId', 'Detector'], how='left')
@@ -1128,7 +1152,9 @@ def create_atspm_detector_health_plots(alerts: 'pd.DataFrame', signals_df: 'pd.D
                                        exclude: Optional[dict] = None,
                                        ped_services: Optional['pd.DataFrame'] = None,
                                        ped_inputs: Optional['pd.DataFrame'] = None,
-                                       ped_cycles: Optional['pd.DataFrame'] = None) -> List[Tuple['plt.Figure', str]]:
+                                       ped_cycles: Optional['pd.DataFrame'] = None,
+                                       phase_greens: Optional['pd.DataFrame'] = None,
+                                       missing_hourly: Optional['pd.DataFrame'] = None) -> List[Tuple['plt.Figure', str]]:
     """Charts for the detector health section (atspm-detector): one chart per signal phase, worst first.
 
     A chart shows the actuations per 15 minutes of the phase's flagged detectors (each in its own colour,
@@ -1157,6 +1183,10 @@ def create_atspm_detector_health_plots(alerts: 'pd.DataFrame', signals_df: 'pd.D
         ped_inputs: Kind 'ped': the phase each button calls (DeviceId, Input, Phase), which colours its phase's walks as the button
         ped_cycles: Kind 'ped': cycles per hour (DeviceId, TimeStamp, Cycles; focus_overview.hourly_cycles), which turns the walks
             into the share of cycles with a walk
+        phase_greens: Kind 'closure': greens per phase and hour from far enough back for a normal range (focus_overview.
+            hourly_terminations), which adds the closed phase's greens per hour against its normal range in a panel below, and
+            a line saying whether the phase kept being served while closed
+        missing_hourly: with phase_greens, the hours each signal sent no data (DeviceId, TimeStamp, MissingData), left blank
 
     Returns:
         List of tuples containing (matplotlib figure, region)
@@ -1247,21 +1277,21 @@ def create_atspm_detector_health_plots(alerts: 'pd.DataFrame', signals_df: 'pd.D
                     what = str(alert['Label']).capitalize()
                 elif kind == 'fault':
                     what = reason.split('; ')[0].split(':')[0].strip()
-                else:   # a lane closure / timing plan: one line per detector, its time and where the traffic went
+                else:   # a lane closure / timing plan: one line per time, its detectors and where the traffic went
                     first = reason.split('; ')[0]
                     span = re.search(r'\w{3} \d{2}:\d{2}-\w{3} \d{2}:\d{2}', first)
                     span = span.group(0) if span else ''
-                    went = [n for n in re.findall(r'det (\d+)', first.split('moved to')[-1])] if 'moved to' in first else []
                     pattern = re.search(r'pattern (\d+)', first)
                     if alert['Status'] == 'lane_closure':
-                        what = f"Det {int(alert['Detector'])} lane closed {span}" + (f", traffic moved to det {', '.join(went)}" if went else '')
+                        what = (f"lane closed {span}" + (f", traffic moved to {went_words(first)}" if 'moved to' in first else ''))
                     else:
-                        what = f"Det {int(alert['Detector'])} silent {span}" + (f" while coordination pattern {pattern.group(1)} ran" if pattern else '')
-                    by_kind[what] = []
-                    continue
+                        what = f"silent {span}" + (f" while coordination pattern {pattern.group(1)} ran" if pattern else '')
                 by_kind.setdefault(what, []).append(int(alert['Detector']))
-            lines = [(f"{what}: {item.lower()} {', '.join(str(n) for n in dict.fromkeys(dets))}" if dets else what, '#333333')
-                     for what, dets in by_kind.items()]
+            if kind in ('fault', 'ped'):
+                lines = [(f"{what}: {item.lower()} {', '.join(str(n) for n in dict.fromkeys(dets))}", '#333333')
+                         for what, dets in by_kind.items()]
+            else:
+                lines = [(f"{item} {', '.join(str(n) for n in dict.fromkeys(dets))} {what}", '#333333') for what, dets in by_kind.items()]
             if extra:
                 lines.append((f"Not drawn (see the table): {item.lower()} {', '.join(str(n) for n in extra)}", '#777777'))
             partners = []
@@ -1271,6 +1301,18 @@ def create_atspm_detector_health_plots(alerts: 'pd.DataFrame', signals_df: 'pd.D
                         partners += [int(n) for n in re.findall(r'det (\d+)', part)]
                 partners = [p for p in dict.fromkeys(partners) if p not in colored]
             colored += partners
+
+            # A lane closure: the closed phase's greens per hour against its normal range, and whether it kept being served.
+            greens, greens_band = None, None
+            if kind == 'closure' and phase >= 0 and phase_greens is not None and not phase_greens.empty:
+                raw = measure(GREEN, phase_greens[phase_greens['DeviceId'].astype(str) == device], [phase])
+                if not raw.empty:
+                    every = count_by_hour(raw, window_start, window_end, missing_hourly, device)
+                    greens_band = normal_range(every, window_start, window_end)
+                    greens = every.reindex(greens_band.index)
+                    closed = _closed_hours(group, greens.index)
+                    if closed.any():
+                        lines.append((_served_words(phase, greens[closed], greens_band[closed]), '#333333'))
 
             wrapped = [(part, color) for text, color in lines for part in textwrap.wrap(text, width=_ATSPM_LINE_CHARS)]
 
@@ -1322,13 +1364,14 @@ def create_atspm_detector_health_plots(alerts: 'pd.DataFrame', signals_df: 'pd.D
                 for k, number in enumerate(colored):
                     for one_phase in button_phases.loc[button_phases['Input'] == number, 'Phase'].dropna():
                         phase_color.setdefault(int(one_phase), _ATSPM_DETECTOR_COLORS[k % len(_ATSPM_DETECTOR_COLORS)])
-            walks_h, walks_gap = (0.85, 0.26) if walks else (0.0, 0.0)
-            chart_h, strip_h, axis_h = (1.25 if walks else 2.0), _ATSPM_STRIP_ROW_H * len(spans) + 0.04, 0.32
+            panel = bool(walks) or greens is not None   # walks or greens in a panel of their own
+            walks_h, walks_gap = (0.85, 0.26) if panel else (0.0, 0.0)
+            chart_h, strip_h, axis_h = (1.25 if panel else 2.0), _ATSPM_STRIP_ROW_H * len(spans) + 0.04, 0.32
             height = title_h + chart_h + walks_gap + walks_h + 0.06 + strip_h + axis_h
             fig = new_figure((7.5, height))
             left_edge, right_edge = 0.085, 0.975
             lower = axis_h / height
-            if walks:
+            if panel:
                 # Top to bottom: presses, the gap with the walks legend, walks, the period strip.
                 strip = fig.add_axes([left_edge, lower, right_edge - left_edge, strip_h / height])
                 ax_walks = fig.add_axes([left_edge, lower + (strip_h + 0.06) / height, right_edge - left_edge, walks_h / height], sharex=strip)
@@ -1382,7 +1425,28 @@ def create_atspm_detector_health_plots(alerts: 'pd.DataFrame', signals_df: 'pd.D
                 strip.spines[spine].set_visible(False)
             plt.setp(ax.get_xticklabels(), visible=False)
 
-            if ax_walks is not None:
+            if ax_walks is not None and greens is not None:
+                # The closed phase's greens per hour through the middle of each hour, its normal range shaded behind.
+                if greens_band['hi'].notna().any():
+                    x, lo = _centred(greens_band['lo'], window_start, window_end)
+                    _, hi = _centred(greens_band['hi'], window_start, window_end)
+                    ax_walks.fill_between(x, lo, hi, color=BAND_COLOR, linewidth=0, zorder=1, label='Normal range')
+                x, y = _centred(greens, window_start, window_end)
+                ax_walks.plot(x, y, color=LINE_COLOR, linewidth=1.2, zorder=3, clip_on=False, label=f'Ph{phase} greens')
+                peak = np.nanmax([greens.max() if greens.notna().any() else 0,
+                                  greens_band['hi'].max() if greens_band['hi'].notna().any() else 0, 1])
+                ax_walks.set_ylim(0, peak * 1.12)
+                ax_walks.yaxis.set_major_locator(mtick.MaxNLocator(nbins=3, integer=True))
+                ax_walks.set_ylabel('Greens / hour', fontsize=10)
+                ax_walks.tick_params(axis='both', labelsize=9.5)
+                ax_walks.grid(True, alpha=0.3, linestyle='--')
+                ax_walks.set_axisbelow(True)
+                ax_walks.set_facecolor('#fafafa')
+                plt.setp(ax_walks.get_xticklabels(), visible=False)
+                handles, labels = ax_walks.get_legend_handles_labels()
+                ax_walks.legend(handles, labels, loc='lower left', bbox_to_anchor=(0, 1), borderaxespad=0.2, fontsize=9, frameon=False,
+                                ncol=max(len(labels), 1))
+            elif ax_walks is not None:
                 # Colour for the phases of the flagged buttons, grey behind them for the signal's other phases.
                 flagged_count = sum(phase in phase_color for phase in walks)
                 for k, (one_phase, series_walks) in enumerate(sorted(walks.items(), key=lambda item: item[0] in phase_color)):
