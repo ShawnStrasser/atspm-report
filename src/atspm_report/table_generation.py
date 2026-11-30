@@ -99,15 +99,17 @@ def _ongoing_aggregation(source_columns):
     return {}
 
 
-def prepare_phase_termination_alerts_table(filtered_df, signals_df, max_rows=10):
+def prepare_phase_termination_alerts_table(filtered_df, signals_df, max_rows=10, hourly=None):
     """
     Prepare a sorted table of phase termination alerts with signal name, phase, and date
-    
+
     Args:
         filtered_df: DataFrame containing phase termination alerts
         signals_df: DataFrame containing signal metadata (DeviceId, Name, Region)
         max_rows: Maximum number of rows to include in the table
-        
+        hourly: Optional {(DeviceId, Phase): (max out share by hour, its usual share by hour)}: the sparkline is then hourly,
+            with the usual share as a grey line behind it, instead of the share by day
+
     Returns:
         Tuple of (Sorted DataFrame with Signal Name, Phase, Date and Alert columns, total_alerts_count)
     """
@@ -172,9 +174,14 @@ def prepare_phase_termination_alerts_table(filtered_df, signals_df, max_rows=10)
         axis=1
     )
     
+    if hourly is not None:
+        pairs = list(zip(result['DeviceId'].astype(str), result['Phase'].astype(int)))
+        result['Sparkline_Data'] = [list(hourly.get(pair, ([], []))[0]) for pair in pairs]
+        result['Sparkline_Expected'] = [list(hourly.get(pair, ([], []))[1]) for pair in pairs]
+
     # Select and order columns
     result, output_columns = _add_ongoing_column(
-        result, ['Signal', 'Phase', 'Date', 'MaxOut %', 'Sparkline_Data']
+        result, ['Signal', 'Phase', 'Date', 'MaxOut %', 'Sparkline_Data'] + (['Sparkline_Expected'] if hourly is not None else [])
     )
     result = result[output_columns]
 
@@ -327,6 +334,8 @@ SPARKLINE_MARGIN = 0.1
 SPARKLINE_EXPECTED_COLOR = '#808080'
 SPARKLINE_EXPECTED_WIDTH = 0.6
 SPARKLINE_EXPECTED_NOTE = "The grey line in a sparkline is the detector's usual count for that hour."
+MAXOUT_EXPECTED_NOTE = "The grey line in a sparkline is the phase's usual max out share for that hour."
+MAXOUT_HOURLY_HEADER = 'Hourly Max Out'
 
 
 def create_sparkline(data, width=1.0, height=0.25, color='#1f77b4', expected=None):
@@ -569,7 +578,8 @@ def _contiguous_runs(values):
     return runs
 
 
-def create_reportlab_table(df, title, styles, total_count=None, max_rows=10, include_trend=True, trend_header='Trend'):
+def create_reportlab_table(df, title, styles, total_count=None, max_rows=10, include_trend=True, trend_header='Trend',
+                           expected_note=SPARKLINE_EXPECTED_NOTE):
     """Create a ReportLab table from a pandas DataFrame
     
     Args:
@@ -601,7 +611,7 @@ def create_reportlab_table(df, title, styles, total_count=None, max_rows=10, inc
         expected_data = df_display['Sparkline_Expected'].tolist()
         df_display = df_display.drop(columns=['Sparkline_Expected'])
         if any(values for values in expected_data):
-            table_notice += f". {SPARKLINE_EXPECTED_NOTE}"
+            table_notice += f". {expected_note}"
 
     # Format percentage columns if they exist
     if 'MaxOut %' in df_display.columns:

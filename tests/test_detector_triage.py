@@ -394,3 +394,13 @@ def test_ranked_table_tells_how_much_room_its_first_signal_needs():
     assert 0 < table.start_height <= MAX_MERGED_HEIGHT + table._rowHeights[0]
     width, height = table.wrap(TABLE_AVAILABLE_WIDTH, TABLE_AVAILABLE_HEIGHT)
     assert width <= TABLE_AVAILABLE_WIDTH + 0.5 and table.split(TABLE_AVAILABLE_WIDTH, 300.0)    # it can start in a part of a page
+
+
+def test_usual_counts_give_the_usual_range_of_the_days_before_the_window():
+    stamps = pd.to_datetime(['2026-11-02 08:00', '2026-11-03 08:00', '2026-11-04 08:00', '2026-11-05 08:00'])
+    counts = pd.DataFrame({'TimeStamp': stamps, 'DeviceId': 'A', 'Detector': 1, 'Total': [10, 20, 30, 0]})
+    plain = usual_detector_counts(counts)
+    assert 'Lo' not in plain.columns
+    usual = usual_detector_counts(counts, before='2026-11-05')
+    row = usual.iloc[0]
+    assert row['Samples'] == 4 and row['Lo'] == pytest.approx(12.0) and row['Hi'] == pytest.approx(28.0)   # the fault day is left out

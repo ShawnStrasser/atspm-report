@@ -139,7 +139,7 @@ PED_KINDS = {'stuck on': 'Ped stuck on', 'long hold': 'Ped stuck on', 'sudden st
 KIND_ORDER = {'Stuck on': 1, 'Silent': 2, 'Counts low': 3, 'Counts high': 4, 'No daily pattern': 5,
               'Ped stuck on': 1, 'Ped silent': 2, 'Ped never calls': 2, 'Ped erratic': 4, 'Ped walks, no presses': 4}
 KIND_WORDS = {'Stuck on': 'stuck on', 'Silent': 'silent', 'Counts low': 'counts fall', 'Counts high': 'counts too high',
-              'No daily pattern': 'no daily pattern', 'Ped stuck on': 'stuck on', 'Ped silent': 'silent',
+              'No daily pattern': 'traffic does not follow a time of day pattern', 'Ped stuck on': 'stuck on', 'Ped silent': 'silent',
               'Ped never calls': 'never calls a walk', 'Ped erratic': 'pressing like a machine',
               'Ped walks, no presses': 'walks without presses'}
 
@@ -161,17 +161,23 @@ def _clock_change(column: str) -> str:
     return (f"(month({column}) = 11 AND day({column}) <= 7 AND isodow({column}) = 7 AND hour({column}) = 1)")
 
 
-def usual_detector_counts(counts: TableLike) -> pd.DataFrame:
+def usual_detector_counts(counts: TableLike, before=None) -> pd.DataFrame:
     """What the detectors usually count (DeviceId, Detector, weekend, clock, Total, Samples), for the traffic weights, from a table with
-    TimeStamp, DeviceId, Detector, Total. Read over as many days as there are, so that one fault does not distort it."""
+    TimeStamp, DeviceId, Detector, Total. Read over as many days as there are, so that one fault does not distort it. With `before`
+    (the start of the health window), Lo and Hi too: the 10th and 90th percentile of the quarter hour on the days before it (the
+    fault charts' usual range)."""
     if counts is None:
         return None
     con = duckdb.connect()
     try:
         con.register('counts', to_pandas(counts))
-        return con.execute("""SELECT DeviceId::VARCHAR AS DeviceId, Detector::INT AS Detector, isodow(TimeStamp) >= 6 AS weekend,
-                                     cast(TimeStamp AS TIME) AS clock, avg(Total) AS Total, count(*) AS Samples
-                              FROM counts GROUP BY ALL""").df()
+        extra, params = '', []
+        if before is not None:
+            extra = ', quantile_cont(Total, 0.1) FILTER (TimeStamp < ?) AS Lo, quantile_cont(Total, 0.9) FILTER (TimeStamp < ?) AS Hi'
+            params = [pd.Timestamp(before).to_pydatetime()] * 2
+        return con.execute(f"""SELECT DeviceId::VARCHAR AS DeviceId, Detector::INT AS Detector, isodow(TimeStamp) >= 6 AS weekend,
+                                      cast(TimeStamp AS TIME) AS clock, avg(Total) AS Total, count(*) AS Samples{extra}
+                               FROM counts GROUP BY ALL""", params).df()
     finally:
         con.close()
 
@@ -583,13 +589,17 @@ def _impact_facts(row: pd.Series, phases: pd.DataFrame) -> list:
     tier = row['Tier']
     if tier == SERVICE_LOST:
         phase = int(row['Phase']) if pd.notna(row['Phase']) else None
-        where = f"Ph{phase} " if phase else ''
+        # The phase first: what stopped, then by how much (user, 2026-11-30).
+        where = f"Phase {phase}" if phase else 'The phase'
         known = [phase] if phase else []
         if row['DetectorType'] == PED:
             if row['Kind'] == 'Ped never calls':
-                return [{'text': f"{where}pressed, no walk ever followed", 'chart': 'ped', 'phases': known}]
-            return [{'text': f"{where}walks: {_plain(row['NormalWalks'])} normal, {_plain(row['Walks'])} {during}", 'chart': 'ped', 'phases': known}]
-        return [{'text': f"{where}greens: {_plain(row['NormalServices'])} normal, {_plain(row['Services'])} {during}", 'chart': 'green', 'phases': known}]
+                return [{'text': f"{where} walks stopped: pressed, no walk ever followed", 'chart': 'ped', 'phases': known}]
+            return [{'text': f"{where} walks stopped: {_plain(row['Walks'])} {during}, usually {_plain(row['NormalWalks'])}",
+                     'chart': 'ped', 'phases': known}]
+        got = _plain(row['Services'])
+        return [{'text': f"{where} stopped being served: {got} green{'' if got == '1' else 's'} {during}, usually {_plain(row['NormalServices'])}",
+                 'chart': 'green', 'phases': known}]
     if tier != OTHER_PHASES:
         return []
     facts = []

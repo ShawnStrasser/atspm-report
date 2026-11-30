@@ -159,9 +159,15 @@ def count_by_hour(series: pd.Series, start, end, missing_hourly: pd.DataFrame, d
     return filled
 
 
-def normal_range(hourly: pd.Series, start, end) -> pd.DataFrame:
-    """(lo, hi) of each hour from start to end: the middle NORMAL_SHARE of the same hour of the day on the BASELINE_DAYS before
-    start, weekdays and weekends apart, without the days least like the others. Empty where there are under MIN_NORMAL_DAYS."""
+def usual_by_hour(hourly: pd.Series, start, end) -> pd.Series:
+    """The usual value of each hour from start to end: the median of normal_range's days for that hour."""
+    return normal_range(hourly, start, end, share=0.0)['lo']
+
+
+def normal_range(hourly: pd.Series, start, end, share: float = NORMAL_SHARE) -> pd.DataFrame:
+    """(lo, hi) of each hour from start to end: the middle `share` (NORMAL_SHARE) of the same hour of the day on the BASELINE_DAYS
+    before start, weekdays and weekends apart, without the days least like the others. Empty where there are under
+    MIN_NORMAL_DAYS."""
     hours = pd.date_range(start, end, freq='h', inclusive='left')
     empty = pd.DataFrame({'lo': np.nan, 'hi': np.nan}, index=hours)
     if hourly is None or hourly.empty:
@@ -180,7 +186,7 @@ def normal_range(hourly: pd.Series, start, end) -> pd.DataFrame:
     if typical > 0:
         days = days[distance <= UNUSUAL_DAY * typical]
     weekend = pd.Series(days.index.day_of_week >= 5, index=days.index)
-    tail = (1 - NORMAL_SHARE) / 2
+    tail = (1 - share) / 2
     bands = {}
     for is_weekend in (False, True):
         group = days[weekend == is_weekend]

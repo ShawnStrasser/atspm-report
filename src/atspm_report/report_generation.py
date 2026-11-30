@@ -32,6 +32,9 @@ from .table_generation import (
     create_reportlab_table,
     ONGOING_SINCE_COLUMN,
     MISSING_HOURLY_HEADER,
+    MAXOUT_EXPECTED_NOTE,
+    MAXOUT_HOURLY_HEADER,
+    SPARKLINE_EXPECTED_NOTE,
 )
 from .atspm_detector_health import ALERT_TYPE as ATSPM_DETECTOR_HEALTH, FAULT_STATUSES, PED, VEHICLE
 from .preempt_cascade import SECTION_EV, SECTION_RAIL, SECTION_TSP
@@ -241,6 +244,7 @@ def _ongoing_section(
         chart_height: float = 2.8*inch,
         chart_width: float = 6.5*inch,
         keep_start: bool = True,
+        expected_note: str = SPARKLINE_EXPECTED_NOTE,
 ) -> list:
     """Build one check's subsection of the Ongoing Issues section, or nothing when there is nothing ongoing. keep_start: its
     heading and table header go to the next page unless the table's first rows fit under them."""
@@ -255,6 +259,7 @@ def _ongoing_section(
         max_rows=max_rows,
         include_trend=include_trend,
         trend_header=trend_header,
+        expected_note=expected_note,
     )
     elements = [Paragraph(title, styles['SubsectionHeading'])]
     elements.append(Spacer(1, 0.1*inch))
@@ -660,8 +665,12 @@ def _generate_pdf_report(
         ongoing_insight_figures: Optional[list] = None,
         insight_rows: int = 5,
         insight_waiting: Optional[pd.DataFrame] = None,
+        maxout_hourly: Optional[dict] = None,
 ) -> Dict[str, BytesIO]:
     """Generate PDF reports for each region with the plots.
+
+    maxout_hourly: {(DeviceId, Phase): (max out share by hour, usual share by hour)} over the report's days, which makes the
+        max out tables' sparklines hourly with the usual share in grey (else the share by day).
 
     insight_alerts / insight_figures / ongoing_insight_figures: the Timing Insights (timing_insights) and their charts as
         (figure, region, check); insight_rows rows per table. The section goes last, before the Ongoing Issues.
@@ -844,6 +853,8 @@ def _generate_pdf_report(
     # Get joke for this report
     joke_text = get_joke(joke_index)
     joke_title = "Joke of the Week"
+
+    maxout_header = MAXOUT_HOURLY_HEADER if maxout_hourly else 'MaxOut (7d)'
 
     # Process each individual region first
     for region in regions:
@@ -1183,6 +1194,7 @@ def _generate_pdf_report(
                 ongoing_alerts['maxout'],
                 region_signals_df,
                 max_rows=rotated_limit,
+                hourly=maxout_hourly,
             )
             total_maxout_ongoing = _waiting_total(
                 ongoing_waiting, 'maxout', total_maxout_ongoing,
@@ -1200,7 +1212,8 @@ def _generate_pdf_report(
                 phase_alerts_df, total_phase_alerts = prepare_phase_termination_alerts_table(
                     filtered_df_maxouts,
                     region_signals_df,
-                    max_rows=max_table_rows
+                    max_rows=max_table_rows,
+                    hourly=maxout_hourly,
                 )
 
                 table_content = create_reportlab_table(
@@ -1209,7 +1222,8 @@ def _generate_pdf_report(
                     styles,
                     total_count=total_phase_alerts,
                     max_rows=max_table_rows,
-                    trend_header='MaxOut (7d)'
+                    trend_header=maxout_header,
+                    expected_note=MAXOUT_EXPECTED_NOTE,
                 )
                 content.extend(table_content)
                 content.append(Spacer(1, 0.3*inch))
@@ -1225,7 +1239,8 @@ def _generate_pdf_report(
             max_table_rows,
             figures=region_ongoing_phase_figures,
             include_trend=True,
-            trend_header='MaxOut (7d)',
+            trend_header=maxout_header,
+            expected_note=MAXOUT_EXPECTED_NOTE,
         ))
 
         region_phase_skip_figures = [fig for fig, reg in (phase_skip_figures or []) if reg == region]

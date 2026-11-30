@@ -93,7 +93,8 @@ RECENCY_WEIGHTS = (1.0, 0.5, 0.25)
 ROW_ORDER = [SERVICE_ROW, HARM_ROW, MAX_OUTS, SKIPS, CONFLICTS, CLEARANCE, PREEMPT, ALARMS, COORDINATION, PED_CATEGORY, OTHER_DETECTORS_ROW, INFORMATION_ROW, MISSING]
 PREEMPT_CHANGES = ('Increase', 'Decrease')
 FLASH_ALARMS = ('MMU Flash', 'Flash - MMU', 'Flash - Fault Monitor')
-LABEL_WORDS = {'stuck on (together)': 'stuck on', 'count zone held ON': 'stuck on', 'counts dropped': 'counts fall'}
+LABEL_WORDS = {'stuck on (together)': 'stuck on', 'count zone held ON': 'stuck on', 'counts dropped': 'counts fall',
+               'no daily pattern': 'traffic does not follow a time of day pattern'}
 # A max-out alert on a phase with a stuck detector, and skips on a phase with a detector that stopped calling, score as linked.
 MAX_OUT_CAUSES = ('Stuck on', 'Ped stuck on', 'Ped erratic')
 SKIP_CAUSES = ('Silent', 'Counts low', 'Ped stuck on', 'Ped erratic')
@@ -227,18 +228,19 @@ def _shown_word(row, word: str) -> str:
     return word
 
 
-def _also_lines(rows, main: str) -> list:
-    """The other findings these detectors have in the days shown, which their charts show too: 'Det 33, 35 also counts fall'.
-
-    """
-    others = {}
+def _also_words(rows, main: str) -> str:
+    """The other findings these detectors have in the days shown, which their charts show too, to end their line with:
+    '; also stuck on and counts fall' (user, 2026-11-30: one line per detector, not one per finding)."""
+    others = []
     for _, row in rows.iterrows():
         periods = row.get('Periods')
         for period in periods if isinstance(periods, (list, tuple)) else []:
             word = LABEL_WORDS.get(period.get('what'), period.get('what'))
-            if word != main:
-                others.setdefault(word, []).append(row['Detector'])
-    return [_line(f"Det {_numbers(numbers)} also {word}", CHART_DETECTOR, rows) for word, numbers in others.items()]
+            if word != main and word not in others:
+                others.append(word)
+    if not others:
+        return ''
+    return '; also ' + (others[0] if len(others) == 1 else ', '.join(others[:-1]) + ' and ' + others[-1])
 
 
 def _merged(spans) -> list:
@@ -371,16 +373,16 @@ def _detector_problems(faults, info=None, counts=None, runs=None, told: set = No
         worded = worded.assign(_event=[_event(row, row['_word']) for _, row in worded.iterrows()])
         # One event's detectors, by what is wrong with them, then what the event was measured to do, once.
         for event, block in ([] if together else worded.groupby('_event', sort=False)):
-            for words, rows in block.groupby('_word', sort=False):
-                harm.append(_line(f"Det {_numbers(rows['Detector'])} {words}{_when_of_all(rows)}", CHART_DETECTOR, rows))
-                harm += _also_lines(rows, words)
-            harm += _impact_lines(block.iloc[0], block['Detector'].nunique(), phases, all_phases)
+            told_lines = [_line(f"Det {_numbers(rows['Detector'])} {words}{_when_of_all(rows)}{_also_words(rows, words)}", CHART_DETECTOR, rows)
+                          for words, rows in block.groupby('_word', sort=False)]
+            impact = _impact_lines(block.iloc[0], block['Detector'].nunique(), phases, all_phases)
+            # A phase that stopped being served is said first, then the detectors that did it.
+            harm += impact + told_lines if (block['Tier'] == SERVICE_LOST).any() else told_lines + impact
             if event[0] == 'group':
                 told.add((device, event[1]))
         for words, rows in ([] if together else others.assign(
                 _word=[_shown_word(row, LABEL_WORDS.get(row['Label'], row['Label'])) for _, row in others.iterrows()]).groupby('_word', sort=False)):
-            lines.append(_line(f"Det {_numbers(rows['Detector'])} {words}{_when_of_all(rows)}", CHART_DETECTOR, rows))
-            lines += _also_lines(rows, words)
+            lines.append(_line(f"Det {_numbers(rows['Detector'])} {words}{_when_of_all(rows)}{_also_words(rows, words)}", CHART_DETECTOR, rows))
         severity = ('service lost' if (group['Tier'] == SERVICE_LOST).any() else
                     'harm to other phases' if (group['Tier'] == OTHER_PHASES).any() else DETECTORS)
         points = SEVERITY[severity]

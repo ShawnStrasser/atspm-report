@@ -195,7 +195,7 @@ def test_long_rows_name_what_does_not_fit():
     assert story.startswith('Too-fast actuations 12 times, 6 h in total, Oct 31: 25% of ONs come within 0.6 s of the last (limit 19%).')
     assert '~1,123 an hour where ~2,945 expected' in story
     assert story.endswith('Ph6 Advance, 1 lane.')
-    assert len(story) < 290
+    assert len(story) < 320    # 'traffic does not follow a time of day pattern' (user, 2026-11-30) is longer than 'no daily pattern'
 
 
 def test_evidence_of_an_unknown_wording_is_kept_without_its_times():

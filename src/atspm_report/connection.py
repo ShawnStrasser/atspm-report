@@ -240,7 +240,7 @@ def _detector_health_inputs(con, t, report_end, days, detector_config, timezone)
                         f'WHERE TimeStamp >= ? AND TimeStamp < ? AND DeviceId IN ({marks})',
                    [report_end - timedelta(days=USUAL_COUNT_DAYS), report_end, *ids], timezone)
     if usual is not None:
-        out['detector_usual_counts'] = usual_detector_counts(usual)
+        out['detector_usual_counts'] = usual_detector_counts(usual, before=window_start)
     out['ped_press_counts'] = _frame(con, f'''
         SELECT time_bucket(INTERVAL 15 MINUTE, TimeStamp) AS TimeStamp, DeviceId, Parameter AS Detector, COUNT(*) AS Total
         FROM "{t["raw_events"]}"

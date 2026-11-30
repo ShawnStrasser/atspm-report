@@ -1112,6 +1112,8 @@ _ATSPM_LEGEND_KEY_CHARS = 7
 _ATSPM_LINE_H = 0.18
 _ATSPM_STRIP_ROW_H = 0.15
 _ATSPM_OTHER_COLOR = '#c6c6c6'
+# A fault chart shades each flagged detector's usual range when it draws this many flagged detectors or fewer.
+USUAL_RANGE_MAX_DRAWN = 3
 
 
 def _closed_hours(alerts: 'pd.DataFrame', hours: 'pd.DatetimeIndex') -> 'np.ndarray':
@@ -1154,7 +1156,8 @@ def create_atspm_detector_health_plots(alerts: 'pd.DataFrame', signals_df: 'pd.D
                                        ped_inputs: Optional['pd.DataFrame'] = None,
                                        ped_cycles: Optional['pd.DataFrame'] = None,
                                        phase_greens: Optional['pd.DataFrame'] = None,
-                                       missing_hourly: Optional['pd.DataFrame'] = None) -> List[Tuple['plt.Figure', str]]:
+                                       missing_hourly: Optional['pd.DataFrame'] = None,
+                                       usual_range: Optional[dict] = None) -> List[Tuple['plt.Figure', str]]:
     """Charts for the detector health section (atspm-detector): one chart per signal phase, worst first.
 
     A chart shows the actuations per 15 minutes of the phase's flagged detectors (each in its own colour,
@@ -1187,6 +1190,8 @@ def create_atspm_detector_health_plots(alerts: 'pd.DataFrame', signals_df: 'pd.D
             hourly_terminations), which adds the closed phase's greens per hour against its normal range in a panel below, and
             a line saying whether the phase kept being served while closed
         missing_hourly: with phase_greens, the hours each signal sent no data (DeviceId, TimeStamp, MissingData), left blank
+        usual_range: Kind 'fault': {(DeviceId, Detector): DataFrame (lo, hi) per quarter hour of the window}, each flagged detector's
+            usual range, shaded in its colour behind its line when a chart draws USUAL_RANGE_MAX_DRAWN flagged detectors or fewer
 
     Returns:
         List of tuples containing (matplotlib figure, region)
@@ -1341,8 +1346,18 @@ def create_atspm_detector_health_plots(alerts: 'pd.DataFrame', signals_df: 'pd.D
             line_labels = {number: f'{item} {number}' + (' (took its traffic)' if number in partners else '')
                            for number in colored}
 
+            # A fault: each flagged detector's usual range behind its line, when few enough are drawn to tell them apart.
+            bands = {}
+            flagged = [number for number in colored if number not in partners]
+            if kind == 'fault' and usual_range and len(flagged) <= USUAL_RANGE_MAX_DRAWN:
+                for number in flagged:
+                    band = usual_range.get((device, number))
+                    if band is not None and band['hi'].notna().any():
+                        bands[number] = band
+            band_labels = {number: f'{item} {number} usual range' for number in bands}
+
             # The legend goes above the plot, in as many rows as its labels need on the chart's width.
-            legend_labels = ([other_label] if others else []) + list(line_labels.values())
+            legend_labels = ([other_label] if others else []) + list(line_labels.values()) + list(band_labels.values())
             legend_rows = math.ceil(sum(len(text) + _ATSPM_LEGEND_KEY_CHARS for text in legend_labels) / _ATSPM_LINE_CHARS)
             title_h = 0.30 + _ATSPM_LINE_H * (len(wrapped) + legend_rows)
             # Ped: the walks in a panel of their own, under the presses, with their legend above them.
@@ -1398,6 +1413,9 @@ def create_atspm_detector_health_plots(alerts: 'pd.DataFrame', signals_df: 'pd.D
 
             for k, number in enumerate(colored):
                 color = _ATSPM_DETECTOR_COLORS[k % len(_ATSPM_DETECTOR_COLORS)]
+                if number in bands:
+                    ax.fill_between(bands[number].index, bands[number]['lo'], bands[number]['hi'], color=color, alpha=0.18,
+                                    linewidth=0, zorder=2, label=band_labels[number])
                 data = series(number)
                 ax.plot(data['TimeStamp'], data['Total'], color=color, linewidth=1.4, zorder=5, clip_on=False,
                         label=line_labels[number])

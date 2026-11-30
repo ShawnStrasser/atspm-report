@@ -25,7 +25,7 @@ HEADINGS = {
     'stuck on': 'Held ON', 'stuck on (together)': 'Held ON', 'count zone held ON': 'Held ON', 'long hold': 'Held ON',
     'silent': 'Silent', 'counts dropped': 'Counts fall',
     'silent at night': 'Misses vehicles at night', 'misses vehicles at night': 'Misses vehicles at night',
-    'counts too high': 'Counts too high', 'busy at night': 'Busy at night', 'no daily pattern': 'No daily pattern',
+    'counts too high': 'Counts too high', 'busy at night': 'Busy at night', 'no daily pattern': 'Traffic does not follow a time of day pattern',
     'spiky counts': 'Spiky counts', 'too-fast actuations': 'Too-fast actuations',
     'too many for the traffic': 'Too many for the traffic', 'pulse mode': 'Looks set to pulse mode',
     'lane closure': 'Lane closed', 'timing plan': 'Quiet under a timing plan',

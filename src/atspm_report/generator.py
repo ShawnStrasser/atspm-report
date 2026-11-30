@@ -37,6 +37,7 @@ from .focus_overview import (
     normal_range,
     phase_words as overview_phase_words,
     signal_phases,
+    usual_by_hour,
 )
 from .report_generation import generate_pdf_report
 from .table_generation import (
@@ -391,6 +392,26 @@ def _usual_by_hour(usual: Optional[pd.DataFrame], devices: list, start, end, sto
     return expected
 
 
+def _usual_range(usual: Optional[pd.DataFrame], devices: list, start, end) -> dict:
+    """{(DeviceId, Detector): DataFrame (lo, hi) of each quarter hour from start to end}: the detector's usual range (detector_usual_counts'
+    Lo and Hi, its 10th and 90th percentile on earlier days of the same kind), for the fault charts. Empty without Lo / Hi."""
+    if usual is None or usual.empty or not devices or not {'Lo', 'Hi'} <= set(usual.columns):
+        return {}
+    rows = usual[usual['DeviceId'].astype(str).isin(devices) & usual['Lo'].notna()].copy()
+    if rows.empty:
+        return {}
+    rows['DeviceId'] = rows['DeviceId'].astype(str)
+    rows['minute'] = [getattr(clock, 'hour', 0) * 60 + getattr(clock, 'minute', 0) for clock in rows['clock']]
+    bins = pd.date_range(start, end, freq='15min', inclusive='left')
+    keys = pd.MultiIndex.from_arrays([bins.day_of_week >= 5, bins.hour * 60 + bins.minute])
+    ranges = {}
+    for (device, detector), one in rows.groupby(['DeviceId', 'Detector']):
+        table = one.set_index(['weekend', 'minute'])[['Lo', 'Hi']]
+        table = table[~table.index.duplicated()]
+        ranges[(device, int(detector))] = table.reindex(keys).set_axis(bins).rename(columns={'Lo': 'lo', 'Hi': 'hi'})
+    return ranges
+
+
 def _signal_match_key(value) -> str:
     if pd.isna(value):
         return ''
@@ -496,6 +517,8 @@ ALERT_CONFIG = {
 
 # A detector's usual count needs this many samples of a typical quarter hour before a sparkline shows it.
 USUAL_MIN_SAMPLES = 5
+# Days the max out tables' hourly sparklines cover: the days of the max out charts under them.
+MAXOUT_SPARKLINE_DAYS = 7
 
 # Safety-critical signal conflicts must be reported every time they are observed.
 UNSUPPRESSED_ALERT_TYPES = {'overlap_dual_indications'}
@@ -1577,6 +1600,8 @@ class ReportGenerator:
         else:
             ongoing_alerts = {alert_type: pd.DataFrame() for alert_type in ALERT_CONFIG}
 
+        # Every new coordination alert, before the reports chose theirs (returned as 'coordination_alerts_all').
+        coordination_all = final_alerts.get(COORDINATION)
         # Coordination alerts: a few per region each run, every one with its chart. The ones left over are not in
         # final_alerts, so they are not filed as told and come up on the next run.
         if final_alerts.get(COORDINATION) is not None and not final_alerts[COORDINATION].empty:
@@ -1652,6 +1677,7 @@ class ReportGenerator:
                 'silent_ped_phases': silent_phases,
                 'hourly_data': hourly_data,
                 **({'coordination_holding': holding_findings} if holding_findings is not None else {}),
+                **self._everything_found(suppressed_alerts, coordination_all, insight_waiting, problem_information),
             }
 
         # Report length (table_limits). The Ongoing tables show each region the signals waiting longest since they were
@@ -1761,14 +1787,37 @@ class ReportGenerator:
         ped_devices = sorted(set(ped_rows['DeviceId'].astype(str)).union(*focus_hidden.values())) if not ped_rows.empty else []
         # The lane closure charts show the closed phase's greens too.
         closure_devices = set(atspm_charted['closure']['DeviceId'].astype(str)) if atspm_charted['closure'] is not None else set()
-        overview_devices = sorted(set(ped_devices).union(closure_devices, *focus_hidden.values()))
-        term_hourly, ped_cycles = None, None
+        # The max out tables' hourly sparklines, with their usual share.
+        maxout_rows = [frame[frame['Alert'] == 1] for frame in (final_alerts.get('maxout'), ongoing_alerts.get('maxout'))
+                       if frame is not None and not frame.empty and 'Alert' in frame]
+        maxout_pairs = (pd.concat(maxout_rows)[['DeviceId', 'Phase']].astype({'DeviceId': str}).drop_duplicates()
+                        if maxout_rows else pd.DataFrame(columns=['DeviceId', 'Phase']))
+        maxout_devices = set(maxout_pairs['DeviceId']) if atspm_window is not None else set()
+        overview_devices = sorted(set(ped_devices).union(closure_devices, maxout_devices, *focus_hidden.values()))
+        term_hourly, ped_cycles, maxout_hourly = None, None, None
         if overview_devices and not _is_empty(terminations):
             reach_end = atspm_window[1] if atspm_window is not None else today
-            reach_start = (atspm_window[0] if atspm_window is not None else reach_end - pd.Timedelta(days=1)) - pd.Timedelta(days=OVERVIEW_BASELINE_DAYS)
+            # The max out sparklines cover the 7 days of the max out charts under their table.
+            maxout_start = reach_end - pd.Timedelta(days=MAXOUT_SPARKLINE_DAYS)
+            reach_start = (min(atspm_window[0], maxout_start) if atspm_window is not None else reach_end - pd.Timedelta(days=1)) - pd.Timedelta(days=OVERVIEW_BASELINE_DAYS)
             term_hourly = hourly_terminations(terminations, overview_devices, reach_start, reach_end)
             if atspm_window is not None:
                 ped_cycles = hourly_cycles(term_hourly, *atspm_window)
+            if maxout_devices:
+                maxout_hourly = {}
+                hours = pd.date_range(maxout_start, reach_end, freq='h', inclusive='left')
+                missing = hourly_data.get('missing_hourly')
+                for device, phase in maxout_pairs.itertuples(index=False):
+                    mine = term_hourly[(term_hourly['DeviceId'].astype(str) == device) & (term_hourly['Phase'] == int(phase))]
+                    if mine.empty:
+                        continue
+                    stamp = pd.to_datetime(mine['TimeStamp']).dt.floor('h')
+                    # An hour without a green has no max out: 0 %, not a gap; only hours the signal sent no data stay blank.
+                    greens = count_by_hour(mine.groupby(stamp)['Total'].sum(), maxout_start, reach_end, missing, device)
+                    maxouts = count_by_hour(mine.groupby(stamp)['MaxOut'].sum(), maxout_start, reach_end, missing, device)
+                    share = (maxouts / greens.where(greens > 0)).where(greens.isna() | (greens > 0), 0.0)
+                    maxout_hourly[(device, int(phase))] = (share.reindex(hours).tolist(),
+                                                           usual_by_hour(share, maxout_start, reach_end).tolist())
         if not ped_rows.empty and atspm_window is not None:
             if not _is_empty(ped_press_counts):
                 atspm_ped_hourly = _hourly_actuations(_window_counts(ped_press_counts, ped_devices, *atspm_window), *atspm_window, fill=0.0)
@@ -1791,9 +1840,12 @@ class ReportGenerator:
                 return []
             devices = chosen['DeviceId'].astype(str).unique().tolist()
             counts = chart_counts[chart_counts['DeviceId'].isin(devices)]
-            greens = {'phase_greens': term_hourly, 'missing_hourly': hourly_data.get('missing_hourly')} if key == 'closure' else {}
+            extra = {'phase_greens': term_hourly, 'missing_hourly': hourly_data.get('missing_hourly')} if key == 'closure' else {}
+            if kind == 'fault':
+                extra['usual_range'] = _usual_range(_to_pandas(detector_usual_counts) if not _is_empty(detector_usual_counts) else None,
+                                                    devices, *atspm_window)
             return create_atspm_detector_health_plots(chosen, signals, figures or num_figures, counts, atspm_info,
-                                                      window=atspm_window, kind=kind, exclude=focus_hidden, **greens)
+                                                      window=atspm_window, kind=kind, exclude=focus_hidden, **extra)
         def ped_figures_for(key, figures=None):
             chosen = operational(ped_charted[key])
             if chosen is None or _is_empty(ped_press_counts):
@@ -1818,7 +1870,8 @@ class ReportGenerator:
             signal_focus, final_alerts, suppressed_alerts, signals, hourly_data, updated_preempt_calls,
             updated_preempt_history, chart_counts, atspm_info, atspm_window,
             ped_press_counts if not _is_empty(ped_press_counts) else None, ped_services, ped_inputs_table,
-            term_hourly=term_hourly, ped_cycles=ped_cycles)
+            term_hourly=term_hourly, ped_cycles=ped_cycles,
+            usual_counts=_to_pandas(detector_usual_counts) if not _is_empty(detector_usual_counts) else None)
 
         log_message("Plots created successfully", 1, verbosity)
         
@@ -1875,6 +1928,7 @@ class ReportGenerator:
                             (DELAY_RISE, SPLIT_FAIL_TREND, PLATOON_TREND)},
             insight_alerts=final_alerts.get(timing_insights.ALERT_TYPE),
             insight_waiting=insight_waiting,
+            maxout_hourly=maxout_hourly,
             insight_figures=insight_figures,
             ongoing_insight_figures=ongoing_insight_figures,
             insight_rows=insight_rows,
@@ -1962,8 +2016,32 @@ class ReportGenerator:
             'silent_ped_phases': silent_phases,
             'hourly_data': hourly_data,
             **({'coordination_holding': holding_findings} if holding_findings is not None else {}),
+            **self._everything_found(suppressed_alerts, coordination_all, insight_waiting, problem_information),
+            # What the emailed reports drew, so a caller can tell which alerts their tables and charts showed.
+            'email_listing': {
+                'focus_hidden': focus_hidden,
+                'ongoing_rotated': ongoing_rotated,
+                'maxout_figure_regions': sorted({region for _, region in phase_figures}),
+                'missing_data_figure_regions': sorted({region for _, region in missing_data_figures}),
+                'coordination_groups': [(list(group.devices), region) for group, region in coordination_figures],
+                'ongoing_coordination_groups': [(list(group.devices), region)
+                                                for group, region in ongoing_coordination_figures],
+            },
         }
-    
+
+    @staticmethod
+    def _everything_found(held_back: dict, coordination_all, insight_waiting, problem_information) -> dict:
+        """The result keys with everything a run found, beyond what its reports list: every held-back repeat per alert
+        type (with OngoingSince; 'ongoing_alerts' holds only the ones a Monday's tables show), every new coordination
+        alert and Timing Insight before the reports chose theirs, and each signal's information lines (lane closures,
+        timing plans, set-up issues)."""
+        return {
+            'held_back_alerts': held_back,
+            'coordination_alerts_all': coordination_all,
+            'insight_waiting': insight_waiting,
+            'problem_information': problem_information,
+        }
+
     def _summarize_phase_skip_alerts(self, alert_rows_all: pd.DataFrame, threshold: int) -> tuple:
         """Aggregate alert rows by device/phase and flag those exceeding the skip threshold."""
         PHASE_SKIP_SUMMARY_COLUMNS = ['DeviceId', 'Phase', 'AggregatedSkips', 'LatestDate']
@@ -2018,7 +2096,7 @@ class ReportGenerator:
 
     def _signal_focus_figures(self, focus, new_alerts, held_back, signals, hourly_data, preempt_calls, preempt_history,
                               detector_counts, detector_table, window, ped_presses, ped_services=None, ped_inputs=None,
-                              term_hourly=None, ped_cycles=None) -> dict:
+                              term_hourly=None, ped_cycles=None, usual_counts=None) -> dict:
         """{signal: (figure, width, height, chart kinds) charts} for the signals of every report's Signal Focus, in the order of its table.
 
         First one overview (focus_overview): the faults of its detectors and buttons over the max outs, waits and greens of the
@@ -2065,7 +2143,8 @@ class ReportGenerator:
                 if faults.empty or detector_counts is None:
                     return []
                 counts = detector_counts[detector_counts['DeviceId'] == device]
-                return unique(create_atspm_detector_health_plots(faults, one, faults['Detector'].nunique(), counts, detector_table, window=window, max_drawn=12))
+                return unique(create_atspm_detector_health_plots(faults, one, faults['Detector'].nunique(), counts, detector_table, window=window, max_drawn=12,
+                                                                 usual_range=_usual_range(usual_counts, [device], start, end)))
 
             faults = health[(health['DetectorType'] == ATSPM_VEHICLE) & health['Status'].isin(ATSPM_FAULT_STATUSES)] if not health.empty else health
             buttons = health[(health['DetectorType'] == ATSPM_PED) & health['Status'].isin(ATSPM_FAULT_STATUSES)] if not health.empty else health

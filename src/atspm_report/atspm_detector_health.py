@@ -287,8 +287,8 @@ LABEL_HEADING = {
     'stuck on': 'Stuck on', 'stuck on (together)': 'Stuck on', 'count zone held ON': 'Stuck on',
     'silent': 'Silent', 'counts dropped': 'Counts fall', 'counts too high': 'Counts too high',
     'silent at night': 'Misses vehicles at night', 'misses vehicles at night': 'Misses vehicles at night',
-    'busy at night': 'Busy at night', 'no daily pattern': 'No daily pattern', 'spiky counts': 'Spiky counts',
-    'too-fast actuations': 'Too-fast actuations', 'too many for the traffic': 'Too many for the traffic',
+    'busy at night': 'Busy at night', 'no daily pattern': 'Traffic does not follow a time of day pattern',
+    'spiky counts': 'Spiky counts', 'too-fast actuations': 'Too-fast actuations', 'too many for the traffic': 'Too many for the traffic',
     'lane closure': 'Lane closure', 'timing plan': 'Timing plan', 'pulse mode': 'Configuration',
 }
 # Findings whose check depends on how many lanes the zone covers: only they name the lanes.
