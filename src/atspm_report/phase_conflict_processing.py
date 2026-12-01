@@ -61,6 +61,15 @@ OVERLAP_PAIR_VALUES = ', '.join(
 
 # Interval classes the conflict checks compare.
 INDICATION_CLASSES = ('Green', 'Yellow', 'Red', 'Overlap Green', 'Overlap Yellow', 'Overlap Red')
+# Only an invalid vehicle indication interval says the signal-state record is untrustworthy at that moment (as in
+# clearance_processing). Invalid ped intervals (Ped Service, Ped Delay) ran for hours and hid every indication of
+# their signal (user, 2026-12-01).
+VALIDITY_CLASSES = INDICATION_CLASSES + ('Overlap Trail Green',)
+# atspm's start events of those intervals (begin green, yellow, red; overlap green, trailing green, yellow, red). One
+# still open when the data ends (in atspm's unmatched_events) has no end yet, so it never reaches the timeline as an
+# invalid interval: a dropped event just before midnight left an overlap yellow running into the next green (08095,
+# 2026-11-30 23:59:50). Such an interval counts as invalid from its start to the end of the day.
+OPEN_START_EVENTS = (1, 8, 10, 61, 62, 63, 64)
 
 # The valid indication intervals that overlap no invalid interval of their
 # signal. Built once per timeline and shared by every conflict check (and the
@@ -75,8 +84,11 @@ invalid_intervals AS (
     SELECT CAST(DeviceId AS VARCHAR) AS DeviceId, StartTime, EndTime
     FROM timeline
     WHERE IsValid IS FALSE
+      AND EventClass IN ({validity_classes})
       AND StartTime IS NOT NULL
       AND EndTime IS NOT NULL
+    UNION ALL
+    SELECT CAST(DeviceId AS VARCHAR), StartTime, EndTime FROM open_input
 )
 SELECT candidate.*
 FROM timeline AS candidate
@@ -89,7 +101,8 @@ WHERE candidate.IsValid IS TRUE
         AND candidate.StartTime < invalid.EndTime
         AND invalid.StartTime < candidate.EndTime
   )
-""".format(indication_classes=', '.join(f"'{name}'" for name in INDICATION_CLASSES))
+""".format(indication_classes=', '.join(f"'{name}'" for name in INDICATION_CLASSES),
+           validity_classes=', '.join(f"'{name}'" for name in VALIDITY_CLASSES))
 
 CLEAN_TIMELINE_CTES = """
 clean_timeline AS (
@@ -321,14 +334,39 @@ def validate_timeline(timeline, context: str = '') -> Optional[pd.DataFrame]:
     return df
 
 
-def run_conflict_queries(timeline: pd.DataFrame, queries: dict) -> dict:
+OPEN_COLUMNS = ['DeviceId', 'StartTime', 'EndTime']
+
+
+def open_intervals(unmatched, start, end) -> pd.DataFrame:
+    """The vehicle indication intervals still open when the data ends (atspm's unmatched_events rows of
+    OPEN_START_EVENTS) that began from `start` on, as invalid spans to `end` (OPEN_COLUMNS). Earlier ones, from a day
+    before, are left out: they are not this day's and would hide the whole day at their signal."""
+    frame = to_pandas(unmatched)
+    empty = pd.DataFrame({'DeviceId': pd.Series(dtype=str), 'StartTime': pd.Series(dtype='datetime64[us]'),
+                          'EndTime': pd.Series(dtype='datetime64[us]')})
+    if frame is None or frame.empty or start is None or end is None:
+        return empty
+    stamps = pd.to_datetime(frame['TimeStamp'], errors='coerce')
+    start, end = pd.Timestamp(start), pd.Timestamp(end)
+    keep = pd.to_numeric(frame['EventId'], errors='coerce').isin(OPEN_START_EVENTS) & (stamps >= start) & (stamps < end)
+    if not keep.any():
+        return empty
+    return pd.DataFrame({'DeviceId': frame.loc[keep, 'DeviceId'].astype(str).to_numpy(),
+                         'StartTime': stamps[keep].astype('datetime64[us]').to_numpy(),
+                         'EndTime': pd.Series(end, index=stamps[keep].index).astype('datetime64[us]').to_numpy()})
+
+
+def run_conflict_queries(timeline: pd.DataFrame, queries: dict, open_spans: Optional[pd.DataFrame] = None) -> dict:
     """Run each query (name -> SQL reading clean_indications) on one connection,
-    with the timeline's clean indications built once -> name -> DataFrame."""
+    with the timeline's clean indications built once -> name -> DataFrame. open_spans: open_intervals(), invalid
+    like the timeline's invalid intervals."""
     con = duckdb.connect()
     try:
         con.register('timeline_input', timeline)
+        con.register('open_input', open_spans if open_spans is not None else open_intervals(None, None, None))
         con.execute(CLEAN_TIMELINE_SQL)
         con.unregister('timeline_input')
+        con.unregister('open_input')
         return {name: con.execute(sql).df() for name, sql in queries.items()}
     finally:
         con.close()

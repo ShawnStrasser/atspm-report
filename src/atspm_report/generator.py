@@ -100,6 +100,7 @@ from .atspm_detector_health import (
 from .phase_conflict_processing import (
     conflicts_frame,
     general_phase_conflict_sql,
+    open_intervals,
     overlap_conflict_sql,
     run_conflict_queries,
     same_movement_color_conflict_sql,
@@ -851,6 +852,7 @@ class ReportGenerator:
         phase_wait: Optional[TableLike] = None,
         coordination_agg: Optional[TableLike] = None,
         timeline: Optional[TableLike] = None,
+        unmatched_events: Optional[TableLike] = None,
         past_alerts: Optional[Dict[str, pd.DataFrame]] = None,
         alarm_history: Optional[pd.DataFrame] = None,
         preempt_history: Optional[pd.DataFrame] = None,
@@ -908,6 +910,10 @@ class ReportGenerator:
                 the alarm and preempt counters use every day present, so passing
                 up to six weeks (older days trimmed to alarm and Preempt rows is
                 fine) rebuilds those counts each run with no history to persist.
+            unmatched_events: atspm's unmatched_events (TimeStamp, DeviceId, EventId, Parameter) as the report day's
+                data ended: an indication interval still open then (a green, yellow or red with no end yet) counts as
+                invalid from its start to the end of the day for the conflict and overlap checks, as a dropped event
+                just before midnight leaves one running (phase_conflict_processing.open_intervals).
             alarm_history: Accumulated daily controller alarm counts with columns:
                 DeviceId, AlarmType, Date, Count, LatestAlarm. For callers that
                 pass one day of timeline: six-week totals are carried across runs
@@ -1549,7 +1555,9 @@ class ReportGenerator:
             queries = {name: sql for name, (sql, _) in conflict_checks.items() if sql is not None}
             context = ' for overlap dual indications' if 'overlap_dual_indications' in queries else ''
             checked_timeline = validate_timeline(timeline_latest, context) if queries else None
-            results = run_conflict_queries(checked_timeline, queries) if checked_timeline is not None else {}
+            open_spans = (open_intervals(unmatched_events, report_day, report_day + pd.Timedelta(days=1))
+                          if report_day is not None else None)
+            results = run_conflict_queries(checked_timeline, queries, open_spans) if checked_timeline is not None else {}
             for name, (_, to_alerts) in conflict_checks.items():
                 new_alerts[name] = to_alerts(results.get(name, pd.DataFrame()))
                 log_message(f'Processed {name}. Shape: {new_alerts[name].shape}', 1, verbosity)
