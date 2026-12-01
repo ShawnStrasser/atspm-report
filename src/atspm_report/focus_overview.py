@@ -31,7 +31,7 @@ from .duckdb_utils import TableLike, run_sql
 from .health_story import HELD_LABELS, NO_TIMES, SILENT_LABELS
 
 BASELINE_DAYS = 21
-NORMAL_SHARE = 0.8
+NORMAL_SHARE = 0.9
 MIN_NORMAL_DAYS = 3
 # A day this many times further from the usual day than the median day is is left out of the normal range.
 UNUSUAL_DAY = 2.5

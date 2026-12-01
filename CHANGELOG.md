@@ -13,6 +13,7 @@
 
 ### Changed
 
+- **Wider normal range on the Signal Focus overview**: the middle 90% of the earlier days (`focus_overview.NORMAL_SHARE` 0.9, was 0.8), so an ordinary hour rarely falls outside it.
 - **Phase skip charts zoom to the skips**: the latest day with a skip on an alerted phase, widened back (whole days, at most a week) only as far as the other skips of that week (`visualization.SKIP_ZOOM_MAX_DAYS`).
 - **Note where delay per vehicle tells the harm**: "Delay per vehicle shown when advance detection is available, otherwise phase wait is used." under the detector health tables (new and ongoing) and under a Signal Focus signal that tells it.
 - **Falling platoon ratio only in coordinated hours** (cycle length over 0, plan not 254 or 255, from `coordination_agg`; `trend_alerts(coordination=)`) and only from 2026-11-16, when atspm's platoon ratio changed (`measure_checks.PLATOON_FROM`); without coordination it judges nothing. The delay rise alert's "arrivals on green fell too" sentence follows the same rule.
