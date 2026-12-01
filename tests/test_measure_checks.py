@@ -96,6 +96,11 @@ def test_holidays_and_day_kinds():
 
 # ---- sudden rise in delay per vehicle ----------------------------------------------------------------------------------
 
+def rises_of_the_day(*args, **kwargs):
+    """delay_rise_alerts judging the day's own rises, without waiting for the next day to confirm them."""
+    return mc.delay_rise_alerts(*args, confirm=False, **kwargs)
+
+
 def delay_tables(report_day='2026-11-20', rise_hours=range(8, 14), usual=10.0, risen=25.0, vehicles=20, days=None,
                  pr_fall=False):
     """15-minute arrival_on_green, approach_delay and platoon_ratio of signal A phase 4 on the weekdays before report_day
@@ -118,7 +123,7 @@ def delay_tables(report_day='2026-11-20', rise_hours=range(8, 14), usual=10.0, r
 
 def test_a_sudden_rise_in_delay_alerts_and_tells_arrivals_on_green_when_they_fell_too():
     ad, aog, pr = delay_tables(pr_fall=True)
-    alerts = mc.delay_rise_alerts(ad, aog, '2026-11-20', platoon_ratio=pr)
+    alerts = rises_of_the_day(ad, aog, '2026-11-20', platoon_ratio=pr)
     assert len(alerts) == 1
     row = alerts.iloc[0]
     assert row.Phase == 4 and row.Hours == list(range(8, 14))
@@ -129,39 +134,39 @@ def test_a_sudden_rise_in_delay_alerts_and_tells_arrivals_on_green_when_they_fel
 
 def test_no_supporting_words_when_arrivals_on_green_held():
     ad, aog, pr = delay_tables()
-    assert 'Arrivals on green' not in mc.delay_rise_alerts(ad, aog, '2026-11-20', platoon_ratio=pr).iloc[0].Text
+    assert 'Arrivals on green' not in rises_of_the_day(ad, aog, '2026-11-20', platoon_ratio=pr).iloc[0].Text
 
 
 def test_too_few_hours_small_rises_and_quiet_approaches_do_not_alert():
-    assert mc.delay_rise_alerts(*delay_tables(rise_hours=range(8, 11))[:2], '2026-11-20').empty
-    assert mc.delay_rise_alerts(*delay_tables(risen=14.0)[:2], '2026-11-20').empty      # under 5 s
-    assert mc.delay_rise_alerts(*delay_tables(vehicles=5)[:2], '2026-11-20').empty      # 20 an hour
+    assert rises_of_the_day(*delay_tables(rise_hours=range(8, 11))[:2], '2026-11-20').empty
+    assert rises_of_the_day(*delay_tables(risen=14.0)[:2], '2026-11-20').empty      # under 5 s
+    assert rises_of_the_day(*delay_tables(vehicles=5)[:2], '2026-11-20').empty      # 20 an hour
 
 
 def test_needs_three_earlier_days_of_the_kind_and_skips_holidays():
     few = [pd.Timestamp(d) for d in ('2026-11-17', '2026-11-18', '2026-11-20')]
-    assert mc.delay_rise_alerts(*delay_tables(days=few)[:2], '2026-11-20').empty
+    assert rises_of_the_day(*delay_tables(days=few)[:2], '2026-11-20').empty
     # Veterans Day is left out of the earlier days: 11-12 has only 11-09 and 11-10 before it.
     early = [pd.Timestamp(d) for d in ('2026-11-09', '2026-11-10', '2026-11-11', '2026-11-12')]
-    assert mc.delay_rise_alerts(*delay_tables('2026-11-12', days=early)[:2], '2026-11-12').empty
+    assert rises_of_the_day(*delay_tables('2026-11-12', days=early)[:2], '2026-11-12').empty
     # No check on a holiday.
-    assert mc.delay_rise_alerts(*delay_tables('2026-11-26')[:2], '2026-11-26').empty
+    assert rises_of_the_day(*delay_tables('2026-11-26')[:2], '2026-11-26').empty
 
 
 def test_faulting_advance_zones_are_neither_flagged_hours_nor_baseline():
     ad, aog, pr = delay_tables()
     faults = mi.fault_spans(pd.DataFrame([finding(2, '2026-11-20 08:00', '2026-11-20 11:00')]), DETECTORS)
-    assert mc.delay_rise_alerts(ad, aog, '2026-11-20', faults).empty     # three hours left: under four
+    assert rises_of_the_day(ad, aog, '2026-11-20', faults).empty     # three hours left: under four
     stop_bar = mi.fault_spans(pd.DataFrame([finding(1, '2026-11-20 08:00', '2026-11-20 11:00')]), DETECTORS)
-    assert len(mc.delay_rise_alerts(ad, aog, '2026-11-20', stop_bar)) == 1
+    assert len(rises_of_the_day(ad, aog, '2026-11-20', stop_bar)) == 1
     # The earlier days' hours faulting too leaves too few baseline days.
     whole = pd.DataFrame([finding(2, f'2026-11-{d} 00:00', f'2026-11-{d} 23:59') for d in ('13', '16', '17')])
-    assert mc.delay_rise_alerts(ad, aog, '2026-11-20', mi.fault_spans(whole, DETECTORS)).empty
+    assert rises_of_the_day(ad, aog, '2026-11-20', mi.fault_spans(whole, DETECTORS)).empty
 
 
 def test_delay_rise_without_its_tables_is_empty():
-    assert mc.delay_rise_alerts(None, None, '2026-11-20').empty
-    assert mc.delay_rise_alerts(delay_tables()[0], None, '2026-11-20').empty
+    assert rises_of_the_day(None, None, '2026-11-20').empty
+    assert rises_of_the_day(delay_tables()[0], None, '2026-11-20').empty
 
 
 def plans(report_day='2026-11-20', report_plan=5, usual_plan=4):
@@ -174,20 +179,20 @@ def plans(report_day='2026-11-20', report_plan=5, usual_plan=4):
 
 def test_earlier_hours_count_only_when_they_ran_the_same_plan():
     ad, aog, pr = delay_tables()
-    assert mc.delay_rise_alerts(ad, aog, '2026-11-20', platoon_ratio=pr, coordination=plans()).empty
-    assert len(mc.delay_rise_alerts(ad, aog, '2026-11-20', platoon_ratio=pr, coordination=plans(report_plan=4))) == 1
+    assert rises_of_the_day(ad, aog, '2026-11-20', platoon_ratio=pr, coordination=plans()).empty
+    assert len(rises_of_the_day(ad, aog, '2026-11-20', platoon_ratio=pr, coordination=plans(report_plan=4))) == 1
     # No Pattern column: every earlier hour counts.
     no_plan = plans().drop(columns='Pattern')
-    assert len(mc.delay_rise_alerts(ad, aog, '2026-11-20', platoon_ratio=pr, coordination=no_plan)) == 1
+    assert len(rises_of_the_day(ad, aog, '2026-11-20', platoon_ratio=pr, coordination=no_plan)) == 1
 
 
 def test_a_phase_barely_served_on_the_earlier_days_is_not_judged():
     ad, aog, pr = delay_tables()
     earlier = pr['TimeStamp'] < pd.Timestamp('2026-11-20')
     pr.loc[earlier, 'Green_Seconds'] = 1.0          # 4 s of green an hour
-    assert mc.delay_rise_alerts(ad, aog, '2026-11-20', platoon_ratio=pr).empty
+    assert rises_of_the_day(ad, aog, '2026-11-20', platoon_ratio=pr).empty
     pr.loc[earlier, 'Green_Seconds'] = 15.0         # 60 s an hour
-    assert len(mc.delay_rise_alerts(ad, aog, '2026-11-20', platoon_ratio=pr)) == 1
+    assert len(rises_of_the_day(ad, aog, '2026-11-20', platoon_ratio=pr)) == 1
 
 
 def test_a_fault_on_another_phase_is_told_not_left_out():
@@ -195,23 +200,23 @@ def test_a_fault_on_another_phase_is_told_not_left_out():
     other = pd.DataFrame([('A', 5, 8, 'Presence')], columns=DETECTORS.columns)
     faults = mi.fault_spans(pd.DataFrame([finding(5, '2026-11-20 09:00', '2026-11-20 10:00')]),
                             pd.concat([DETECTORS, other], ignore_index=True))
-    row = mc.delay_rise_alerts(ad, aog, '2026-11-20', faults, platoon_ratio=pr).iloc[0]
+    row = rises_of_the_day(ad, aog, '2026-11-20', faults, platoon_ratio=pr).iloc[0]
     assert row.Text.endswith('A detector of phase 8 had a known fault in some of these hours, which can change how this '
                              'phase is served.')
-    assert 'known fault' not in mc.delay_rise_alerts(ad, aog, '2026-11-20', platoon_ratio=pr).iloc[0].Text
+    assert 'known fault' not in rises_of_the_day(ad, aog, '2026-11-20', platoon_ratio=pr).iloc[0].Text
     # A few minutes of faults on the other phase are not told.
     brief = mi.fault_spans(pd.DataFrame([finding(5, '2026-11-20 09:00', '2026-11-20 09:10')]),
                            pd.concat([DETECTORS, other], ignore_index=True))
-    assert 'known fault' not in mc.delay_rise_alerts(ad, aog, '2026-11-20', brief, platoon_ratio=pr).iloc[0].Text
+    assert 'known fault' not in rises_of_the_day(ad, aog, '2026-11-20', brief, platoon_ratio=pr).iloc[0].Text
 
 
 def test_earlier_days_since_the_last_report_are_judged_and_named():
     ad, aog, pr = delay_tables()                     # the rise is on Friday 11-20
     # A Monday run judges Friday to Sunday; the alert names its day.
-    alerts = mc.delay_rise_alerts(ad, aog, '2026-11-22', platoon_ratio=pr, check_days=3)
+    alerts = rises_of_the_day(ad, aog, '2026-11-22', platoon_ratio=pr, check_days=3)
     assert len(alerts) == 1 and alerts.iloc[0].Date == pd.Timestamp('2026-11-20')
     assert alerts.iloc[0].Text.startswith('On Fri 11/20: Delay per vehicle on phase 4 rose')
-    assert mc.delay_rise_alerts(ad, aog, '2026-11-22', platoon_ratio=pr).empty
+    assert rises_of_the_day(ad, aog, '2026-11-22', platoon_ratio=pr).empty
     assert mc.judged_days('2026-11-22', 3) == list(pd.date_range('2026-11-20', '2026-11-22'))
 
 
@@ -232,21 +237,25 @@ def split_table(days=21, last=0.70, usual=0.10, cycles=100, wobble=0.01, night=0
     return pd.DataFrame(rows, columns=['TimeStamp', 'DeviceId', 'Phase', 'Split_Failure', 'Cycles'])
 
 
+SPLIT_JUMP = {'jump': 0.20}   # the one-day rule, off by default since 11-30
+PLATOON_JUMP = {'jump': 0.4}
+
+
 def test_rising_split_failures_alert_with_enough_history():
-    alerts = mc.trend_alerts(mc.SPLIT_FAIL_TREND, split_table(), '2026-12-10')
+    alerts = mc.trend_alerts(mc.SPLIT_FAIL_TREND, split_table(), '2026-12-10', thresholds=SPLIT_JUMP)
     assert len(alerts) == 1 and alerts.iloc[0].Text == 'Phase 4 left a queue on 55 % of cycles, against 10 % on the 10 weekdays before.'
 
 
 def test_trends_quietly_do_nothing_without_enough_earlier_days_of_the_kind():
     # 16 days to Thursday 12-10 hold 10 weekdays (Thanksgiving and the day after left out): 3 recent, 7 earlier, under 8.
-    assert mc.trend_alerts(mc.SPLIT_FAIL_TREND, split_table(days=16), '2026-12-10').empty
-    assert len(mc.trend_alerts(mc.SPLIT_FAIL_TREND, split_table(days=17), '2026-12-10')) == 1
+    assert mc.trend_alerts(mc.SPLIT_FAIL_TREND, split_table(days=16, last_days=3), '2026-12-10').empty
+    assert len(mc.trend_alerts(mc.SPLIT_FAIL_TREND, split_table(days=17, last_days=3), '2026-12-10')) == 1
     assert mc.trend_alerts(mc.SPLIT_FAIL_TREND, None, '2026-12-10').empty
 
 
 def test_a_one_day_rise_needs_the_jump_but_a_few_days_need_only_the_rise():
     # One day 12 points up: under the one-day jump of 20.
-    assert mc.trend_alerts(mc.SPLIT_FAIL_TREND, split_table(last=0.25, wobble=0), '2026-12-10').empty
+    assert mc.trend_alerts(mc.SPLIT_FAIL_TREND, split_table(last=0.25, wobble=0), '2026-12-10', thresholds=SPLIT_JUMP).empty
     # The same 12 points held for the last three weekdays: flagged, told over the recent days.
     three = mc.trend_alerts(mc.SPLIT_FAIL_TREND, split_table(last=0.25, wobble=0, last_days=3), '2026-12-10')
     assert len(three) == 1 and 'over its last 3 weekdays' in three.iloc[0].Text
@@ -261,7 +270,7 @@ def test_a_steady_climb_is_flagged_and_a_bad_day_does_not_echo():
     table = split_table(end='2026-12-10')
     table = table[table['TimeStamp'] < '2026-12-09']
     later = split_table(days=2, last=0.10, wobble=0, end='2026-12-10')
-    assert mc.trend_alerts(mc.SPLIT_FAIL_TREND, pd.concat([table, later]), '2026-12-10').empty
+    assert mc.trend_alerts(mc.SPLIT_FAIL_TREND, pd.concat([table, later]), '2026-12-10', thresholds=SPLIT_JUMP).empty
 
 
 def test_weekdays_are_judged_against_weekdays_only():
@@ -274,11 +283,11 @@ def test_weekdays_are_judged_against_weekdays_only():
 
 
 def test_split_failure_trend_leaves_out_overnight_failing_zones_and_faults():
-    assert mc.trend_alerts(mc.SPLIT_FAIL_TREND, split_table(night=0.9), '2026-12-10').empty
+    assert mc.trend_alerts(mc.SPLIT_FAIL_TREND, split_table(night=0.9, last_days=3), '2026-12-10').empty
     faults = mi.fault_spans(pd.DataFrame([finding(1, '2026-12-10 12:00', '2026-12-10 12:30')]), DETECTORS)
-    assert mc.trend_alerts(mc.SPLIT_FAIL_TREND, split_table(), '2026-12-10', faults).empty
+    assert mc.trend_alerts(mc.SPLIT_FAIL_TREND, split_table(last_days=3), '2026-12-10', faults).empty
     advance = mi.fault_spans(pd.DataFrame([finding(2, '2026-12-10 12:00', '2026-12-10 12:30')]), DETECTORS)
-    assert len(mc.trend_alerts(mc.SPLIT_FAIL_TREND, split_table(), '2026-12-10', advance)) == 1
+    assert len(mc.trend_alerts(mc.SPLIT_FAIL_TREND, split_table(last_days=3), '2026-12-10', advance)) == 1
 
 
 def test_falling_platoon_ratio_alerts():
@@ -289,9 +298,11 @@ def test_falling_platoon_ratio_alerts():
     green = np.where(last, 0.25, 0.6 + wobble) * 40
     pr = pd.DataFrame({'TimeStamp': stamps, 'DeviceId': 'A', 'Phase': 4, 'Total_Actuations': 40,
                        'Green_Actuations': green, 'Green_Seconds': 450.0})
-    alerts = mc.trend_alerts(mc.PLATOON_TREND, pr, '2026-12-10')
+    alerts = mc.trend_alerts(mc.PLATOON_TREND, pr, '2026-12-10', thresholds=PLATOON_JUMP)
     assert len(alerts) == 1 and alerts.iloc[0].Text.startswith('Phase 4 platoon ratio fell to 0.50')
-    assert mc.trend_alerts(mc.PLATOON_TREND, pr[pr['TimeStamp'] >= '2026-11-25'], '2026-12-10').empty
+    assert mc.trend_alerts(mc.PLATOON_TREND, pr[pr['TimeStamp'] >= '2026-11-25'], '2026-12-10', thresholds=PLATOON_JUMP).empty
+    # By default a one-day fall is not told.
+    assert mc.trend_alerts(mc.PLATOON_TREND, pr, '2026-12-10').empty
 
 
 def test_the_max_out_method_is_unchanged_for_max_outs():
@@ -308,12 +319,13 @@ def test_falling_platoon_ratio_leaves_out_faulting_advance_zones_and_needs_the_r
     pr = pd.DataFrame({'TimeStamp': stamps, 'DeviceId': 'A', 'Phase': 4, 'Total_Actuations': 40,
                        'Green_Actuations': green, 'Green_Seconds': 450.0})
     advance = mi.fault_spans(pd.DataFrame([finding(2, '2026-12-10 12:00', '2026-12-10 12:30')]), DETECTORS)
-    assert mc.trend_alerts(mc.PLATOON_TREND, pr, '2026-12-10', advance).empty
+    assert mc.trend_alerts(mc.PLATOON_TREND, pr, '2026-12-10', advance, thresholds=PLATOON_JUMP).empty
     stop_bar = mi.fault_spans(pd.DataFrame([finding(1, '2026-12-10 12:00', '2026-12-10 12:30')]), DETECTORS)
-    assert len(mc.trend_alerts(mc.PLATOON_TREND, pr, '2026-12-10', stop_bar)) == 1
+    assert len(mc.trend_alerts(mc.PLATOON_TREND, pr, '2026-12-10', stop_bar, thresholds=PLATOON_JUMP)) == 1
     # A report day after the fall: no alert dated an earlier day, unless that day is judged too.
-    assert mc.trend_alerts(mc.PLATOON_TREND, pr, '2026-12-11').empty
-    assert mc.trend_alerts(mc.PLATOON_TREND, pr, '2026-12-11', check_days=2).iloc[0].Text.startswith('On Thu 12/10: Phase 4')
+    assert mc.trend_alerts(mc.PLATOON_TREND, pr, '2026-12-11', thresholds=PLATOON_JUMP).empty
+    assert mc.trend_alerts(mc.PLATOON_TREND, pr, '2026-12-11', check_days=2,
+                           thresholds=PLATOON_JUMP).iloc[0].Text.startswith('On Thu 12/10: Phase 4')
 
 
 def test_delay_rise_numbers_are_sums_divided_once():
@@ -323,6 +335,53 @@ def test_delay_rise_numbers_are_sums_divided_once():
     ad.loc[busy, 'Delay_Seconds'] *= 2
     aog.loc[busy, 'Total_Actuations'] *= 2
     pr.loc[busy, ['Total_Actuations', 'Green_Actuations']] *= 2
-    row = mc.delay_rise_alerts(ad, aog, '2026-11-20', platoon_ratio=pr).iloc[0]
+    row = rises_of_the_day(ad, aog, '2026-11-20', platoon_ratio=pr).iloc[0]
     report = (ad['TimeStamp'] >= '2026-11-20') & ad['TimeStamp'].dt.hour.isin(row.Hours)
     assert row.Value == pytest.approx(ad.loc[report, 'Delay_Seconds'].sum() / aog.loc[report, 'Total_Actuations'].sum())
+
+
+def test_a_one_day_rise_in_split_failures_is_not_told_by_default():
+    assert mc.trend_alerts(mc.SPLIT_FAIL_TREND, split_table(), '2026-12-10').empty           # 70 % on one day only
+    lasting = mc.trend_alerts(mc.SPLIT_FAIL_TREND, split_table(last_days=3), '2026-12-10')
+    assert len(lasting) == 1 and 'over its last 3 weekdays' in lasting.iloc[0].Text
+
+
+def two_day_delay_tables(second=25.0):
+    """delay_tables with the rise on Thu 11-19 and delay per vehicle `second` in the same hours on Fri 11-20."""
+    days = [d for d in pd.date_range('2026-11-05', '2026-11-20') if d.day_of_week < 5]
+    ad, aog, pr = delay_tables('2026-11-19', days=days)
+    friday = (ad['TimeStamp'] >= '2026-11-20') & ad['TimeStamp'].dt.hour.isin(range(8, 14))
+    ad.loc[friday, 'Delay_Seconds'] = second * 20
+    return ad, aog, pr
+
+
+def test_a_delay_rise_alerts_once_the_next_day_of_the_kind_still_has_it():
+    ad, aog, pr = two_day_delay_tables()
+    # The rise on Thursday alone: judged on Thursday it is not told yet.
+    assert mc.delay_rise_alerts(ad, aog, '2026-11-19', platoon_ratio=pr).empty
+    alerts = mc.delay_rise_alerts(ad, aog, '2026-11-20', platoon_ratio=pr)
+    assert len(alerts) == 1
+    row = alerts.iloc[0]
+    assert row.Date == pd.Timestamp('2026-11-20') and row.Hours == list(range(8, 14)) and row.Value == pytest.approx(25.0)
+    assert row.Text.startswith('Delay per vehicle on phase 4 rose to 25 s from 10 s in the same hours of the last 5 weekdays '
+                               '(6 hours: 8:00-14:00) on Thu 11/19, and was still 25 s in those hours on Fri 11/20.')
+
+
+def test_a_delay_rise_gone_the_next_day_is_not_told():
+    ad, aog, pr = two_day_delay_tables(second=10.0)
+    assert mc.delay_rise_alerts(ad, aog, '2026-11-20', platoon_ratio=pr).empty
+    # Still up, but under 5 s over the usual: not told either.
+    assert mc.delay_rise_alerts(*two_day_delay_tables(second=14.0)[:2], '2026-11-20').empty
+    # The next day's hours faulting on the advance zone: nothing left to confirm with.
+    ad, aog, pr = two_day_delay_tables()
+    faults = mi.fault_spans(pd.DataFrame([finding(2, '2026-11-20 00:00', '2026-11-20 23:59')]), DETECTORS)
+    assert mc.delay_rise_alerts(ad, aog, '2026-11-20', faults, platoon_ratio=pr).empty
+
+
+def test_a_monday_confirms_the_friday_before():
+    days = [d for d in pd.date_range('2026-11-05', '2026-11-23') if d.day_of_week < 5]
+    ad, aog, pr = delay_tables('2026-11-20', days=days)
+    monday = (ad['TimeStamp'] >= '2026-11-23') & ad['TimeStamp'].dt.hour.isin(range(8, 14))
+    ad.loc[monday, 'Delay_Seconds'] = 25.0 * 20
+    alerts = mc.delay_rise_alerts(ad, aog, '2026-11-23', platoon_ratio=pr)
+    assert len(alerts) == 1 and 'on Fri 11/20, and was still 25 s in those hours on Mon 11/23.' in alerts.iloc[0].Text

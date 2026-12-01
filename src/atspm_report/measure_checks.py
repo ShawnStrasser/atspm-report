@@ -20,20 +20,31 @@ almost never served had a delay figure near zero, then 64 s on the day it was se
 detector faults on another phase of the signal, STEP_OTHER_FAULT_MINUTES or more in the flagged hours, are told in the
 text, not left out (leaving those hours out would blank about a quarter of all signal-hours): a held or lost call on one
 phase changes how the others are served. A few minutes of erratic calls are not told.
+From the replay of 11-12 to 11-25 (2026-11-30): STEP_CONFIRM_NEXT_DAY, a rise alerts only when the next day of the
+same kind still has it, in the same hours, against the same earlier days (the alert comes a day later and names
+both days). Of 37 weekday rises from 11-13 to 11-23, 23 were gone the next weekday (a one-afternoon incident, a few
+bad hours, a detector fault that cleared); 14 held, and those were mostly real: main-street detectors that stopped
+counting, an advance detector gone silent with its phase then maxing out every cycle, a detection change.
 
 Trends (trend_alerts). One value per phase and day: the share of cycles that failed, or the platoon ratio. Each judged
 day is compared with the phase's earlier days of the same kind only (weekdays with weekdays, weekend days with weekend
 days; holidays left out) inside the history window: its latest TREND_RECENT_DAYS days of the kind (ending on the judged
 day) against the days before them (TREND_MIN_BASELINE_DAYS or more). A day is flagged either way:
-- one day: the day alone is `jump` over the earlier days' average and `zscore` of their spread above it;
+- one day (only with a `jump`; None by default since 2026-11-30): the day alone is `jump` over the earlier days'
+  average and `zscore` of their spread above it;
 - several days: the recent days' average is `rise` over the earlier days' average and `zscore` standard errors above it
-  (the spread times the square root of 1/recent + 1/earlier days), with the day itself still `rise` above it. A step that
-  lasted a few days and a steady climb are caught; one bad day echoing in the recent average is not.
+  (the spread times the square root of 1/recent + 1/earlier days), with the judged day itself `rise` above it and,
+  since 2026-11-30, each recent day half the rise above it. A step that lasted a few days and a steady climb are caught;
+  one bad day, on the judged day or echoing in the recent average, is not.
 The spread is the day-to-day one, from each earlier day to the next (so a steady climb does not hide itself by widening
 it), taken as at least rise / zscore: for a steady phase the rise decides, for a noisy one the z-score. The
 rises are the study's (+10 points of split failures, 0.2 of platoon ratio). The one-day jump is twice that: on 11-13 and
 11-16, judged against the weekdays before, a one-day +0.10 passed at 4 to 7 phases a day for split failures and a 0.2 fall
 at 20 to 39 for platoon ratio; twice those, 0 to 3 and 8 to 12. Provisional until about three weeks of data are reviewed.
+The review of 11-24 to 11-29 (2026-11-30, the first days with enough history) dropped the one-day rule and asks every
+recent day to carry half the rise: 3 of 5 split failure alerts were one Saturday in Thanksgiving week (2 % of cycles, 26 to 28 %
+on 11-28, 0 to 5 % on 11-29; a big enough single day also lifted the recent average), and all 62 platoon ratio alerts
+fell in Thanksgiving week; the lasting split failure rise (17 % to 31 % of cycles from 11-18) still alerts.
 Left out: hours with a known fault on the zones the measure comes from (measure_inputs), and then the whole phase-day,
 since a day with hours missing is not comparable with full days; days with too few cycles or arrivals; and a phase's
 split failures for the whole day when its zones fail overnight (TREND_NIGHT_SPLIT_FAIL_SHARE of cycles from 0 to 5 h:
@@ -72,11 +83,12 @@ STEP_MIN_GREEN_SECONDS = 60.0       # green in the hour, on average over the ear
 STEP_OTHER_FAULT_MINUTES = 15.0     # another phase's faults in the flagged hours worth telling (one 15-minute bin)
 STEP_PLATOON_DROP = 0.2
 STEP_PLATOON_SD_FLOOR = 0.05
+STEP_CONFIRM_NEXT_DAY = True       # alert only when the next day of the kind still has the rise (review of 11-30)
 
 # ---- Trends -----------------------------------------------------------------------------------------------------------
 WEEKDAY, WEEKEND = 'weekdays', 'weekend days'
-SPLIT_FAIL_TREND_DEFAULTS = {'rise': 0.10, 'jump': 0.20, 'zscore': 4.0, 'min_volume': 30}
-PLATOON_TREND_DEFAULTS = {'rise': 0.2, 'jump': 0.4, 'zscore': 4.0, 'min_volume': 300}
+SPLIT_FAIL_TREND_DEFAULTS = {'rise': 0.10, 'jump': None, 'zscore': 4.0, 'min_volume': 30}
+PLATOON_TREND_DEFAULTS = {'rise': 0.2, 'jump': None, 'zscore': 4.0, 'min_volume': 300}
 TREND_RECENT_DAYS = {WEEKDAY: 3, WEEKEND: 2}
 TREND_MIN_BASELINE_DAYS = {WEEKDAY: 8, WEEKEND: 3}
 TREND_HISTORY_DAYS = 21
@@ -165,8 +177,56 @@ def _other_phase_faults(faults: Optional[pd.DataFrame], device, phase, day, hour
     return sorted(p for p, m in minutes.items() if m >= STEP_OTHER_FAULT_MINUTES)
 
 
-def _delay_rise_day(approach_delay, arrival_on_green, day, faults, platoon_ratio, devices, coordination) -> pd.DataFrame:
-    """delay_rise_alerts for one judged day."""
+def _previous_day_of_kind(day):
+    """The last day of the same kind before day, holidays skipped, inside STEP_LOOKBACK_DAYS; None without one."""
+    start = day - pd.Timedelta(days=STEP_LOOKBACK_DAYS)
+    off = set(mi.holidays(start, day))
+    earlier = [d for d in pd.date_range(start, day - pd.Timedelta(days=1)) if mi.day_kind(d) == mi.day_kind(day)
+               and d.date() not in off]
+    return earlier[-1] if earlier else None
+
+
+def _confirmed_rise_day(approach_delay, arrival_on_green, day, faults, platoon_ratio, devices, coordination) -> pd.DataFrame:
+    """delay_rise_alerts for one judged day with STEP_CONFIRM_NEXT_DAY: the rises of the previous day of the kind that
+    held on this day (delay per vehicle in the same hours still STEP_MIN_RISE_SECONDS and STEP_MIN_RISE_SHARE over the
+    usual, in half or more of those hours with data). Dated this day."""
+    if day.date() in mi.holidays(day, day):
+        return _empty()
+    before = _previous_day_of_kind(day)
+    if before is None:
+        return _empty()
+    return _delay_rise_day(approach_delay, arrival_on_green, before, faults, platoon_ratio, devices, coordination,
+                           confirm_on=day)
+
+
+def _still_risen(found: pd.DataFrame, approach_delay, arrival_on_green, day, faults) -> pd.Series:
+    """Delay per vehicle on day in each found row's hours (NaN when under half of them have data), by row."""
+    hours = mi.hourly_delay(approach_delay, arrival_on_green, day, day + pd.Timedelta(days=1),
+                            found['DeviceId'].astype(str).unique().tolist())
+    if hours.empty:
+        return pd.Series(np.nan, index=found.index)
+    con = mi.connect()
+    try:
+        con.register('h', hours)
+        con.register('faults', faults)
+        hours = con.execute(f"""
+            SELECT DeviceId, Phase, hour(hr) AS hh, dsum, veh FROM h
+            WHERE bins = 4 AND veh >= {STEP_MIN_ARRIVALS_PER_HOUR} AND NOT {mi.masked_sql('h', mi.ADVANCE)}
+        """).df()
+    finally:
+        con.close()
+    values = []
+    for row in found.itertuples():
+        x = hours[(hours['DeviceId'].astype(str) == str(row.DeviceId)) & (hours['Phase'] == int(row.Phase))
+                  & hours['hh'].isin([int(h) for h in row.Hours])]
+        values.append(x['dsum'].sum() / x['veh'].sum() if len(x) * 2 >= len(row.Hours) and x['veh'].sum() > 0 else np.nan)
+    return pd.Series(values, index=found.index)
+
+
+def _delay_rise_day(approach_delay, arrival_on_green, day, faults, platoon_ratio, devices, coordination,
+                    confirm_on=None) -> pd.DataFrame:
+    """delay_rise_alerts for one judged day. confirm_on: a later day the rise must still hold on (the alert is then
+    dated that day and says so)."""
     if day.date() in mi.holidays(day, day):
         return _empty()
     start, end = day - pd.Timedelta(days=STEP_LOOKBACK_DAYS), day + pd.Timedelta(days=1)
@@ -239,10 +299,20 @@ def _delay_rise_day(approach_delay, arrival_on_green, day, faults, platoon_ratio
         con.close()
     if found.empty:
         return _empty()
+    still = None
+    if confirm_on is not None:
+        still = _still_risen(found, approach_delay, arrival_on_green, confirm_on, faults)
+        rise = still - found['Usual']
+        found = found[(rise >= STEP_MIN_RISE_SECONDS) & (rise >= STEP_MIN_RISE_SHARE * found['Usual'])]
+        if found.empty:
+            return _empty()
     texts = []
     for row in found.itertuples():
+        held = '' if still is None else (f" on {_day_label(day)}, and was still {still[row.Index]:.0f} s in those hours "
+                                         f"on {_day_label(confirm_on)}")
         text = (f"Delay per vehicle on phase {int(row.Phase)} rose to {row.Value:.0f} s from {row.Usual:.0f} s in the same "
-                f"hours of {_kind_days(day, baseline[-int(row.days):])} ({len(row.Hours)} hours: {_hour_spans(row.Hours)}).")
+                f"hours of {_kind_days(day, baseline[-int(row.days):])} ({len(row.Hours)} hours: {_hour_spans(row.Hours)})"
+                f"{held}.")
         if row.platoon_hours * 2 >= len(row.Hours) and pd.notna(row.Aog) and pd.notna(row.AogUsual):
             text += (f" Arrivals on green fell too, from {row.AogUsual:.0f} % to {row.Aog:.0f} % "
                      f"(platoon ratio {row.PrUsual:.2f} to {row.Pr:.2f}).")
@@ -251,22 +321,26 @@ def _delay_rise_day(approach_delay, arrival_on_green, day, faults, platoon_ratio
             text += (f" A detector of phase{'s' if len(others) > 1 else ''} {' and '.join(map(str, others))} had a known "
                      f"fault in some of these hours, which can change how this phase is served.")
         texts.append(text)
-    return pd.DataFrame({'DeviceId': found['DeviceId'].astype(str), 'Date': day, 'Phase': found['Phase'].astype(int),
+    return pd.DataFrame({'DeviceId': found['DeviceId'].astype(str), 'Date': day if confirm_on is None else confirm_on,
+                         'Phase': found['Phase'].astype(int),
                          'Text': texts, 'Hours': [list(map(int, h)) for h in found['Hours']],
                          'Value': found['Value'], 'Usual': found['Usual']})[ALERT_COLUMNS]
 
 
 def delay_rise_alerts(approach_delay, arrival_on_green, report_day, faults: Optional[pd.DataFrame] = None,
                       platoon_ratio=None, devices: Optional[list] = None, coordination=None,
-                      check_days: int = 1) -> pd.DataFrame:
+                      check_days: int = 1, confirm: bool = STEP_CONFIRM_NEXT_DAY) -> pd.DataFrame:
     """One row per phase whose delay per vehicle rose suddenly on one of the check_days days ending on report_day, on
     its latest such day (ALERT_COLUMNS; Hours the flagged hours, Value and Usual the delay per vehicle in them on the day
-    and on the earlier days). coordination: coordination_agg with Pattern, for the same-plan rule (without it every
-    earlier hour counts). Empty without the two tables, on holidays, or without enough earlier days of the kind."""
+    and on the earlier days). confirm: a rise alerts only once the next day of the same kind still has it (the alert is
+    dated that day; Hours, Value and Usual stay the rise's). coordination: coordination_agg with Pattern, for the
+    same-plan rule (without it every earlier hour counts). Empty without the two tables, on holidays, or without enough
+    earlier days of the kind."""
     if report_day is None or not (mi.present(approach_delay) and mi.present(arrival_on_green)):
         return _empty()
-    return _latest_per_phase([_delay_rise_day(approach_delay, arrival_on_green, day, faults, platoon_ratio, devices,
-                                              coordination) for day in judged_days(report_day, check_days)], report_day)
+    judge = _confirmed_rise_day if confirm else _delay_rise_day
+    return _latest_per_phase([judge(approach_delay, arrival_on_green, day, faults, platoon_ratio, devices, coordination)
+                              for day in judged_days(report_day, check_days)], report_day)
 
 
 # ======================================================================================================================
@@ -362,6 +436,7 @@ def trend_alerts(kind: str, table, report_day, faults: Optional[pd.DataFrame] = 
             ), s AS (
                 SELECT DeviceId, Phase, Date, any_value(dv) AS dv, any_value(recent) AS recent, any_value(min_base) AS min_base,
                        avg(v) FILTER (WHERE rn <= recent) AS rm, count(*) FILTER (WHERE rn <= recent) AS nr,
+                       min(v) FILTER (WHERE rn <= recent) AS rmin,
                        avg(v) FILTER (WHERE rn > recent) AS bm, count(*) FILTER (WHERE rn > recent) AS nb,
                        -- the day-to-day spread from one earlier day to the next (a steady climb does not widen it)
                        sqrt(sum((v - pv) * (v - pv)) FILTER (WHERE rn > recent AND pv IS NOT NULL)
@@ -377,8 +452,12 @@ def trend_alerts(kind: str, table, report_day, faults: Optional[pd.DataFrame] = 
     z, rise, jump = limits['zscore'], limits['rise'], limits['jump']
     sd = np.maximum(scored['bs'].fillna(0).to_numpy(float), rise / z)
     up_day, up_recent = scored['dv'] - scored['bm'], scored['rm'] - scored['bm']
-    one_day = (up_day >= jump) & (up_day / sd >= z)
-    several = (up_recent >= rise) & (up_recent / (sd * np.sqrt(1.0 / scored['nr'] + 1.0 / scored['nb'])) >= z) & (up_day >= rise)
+    # jump None: no one-day rule, only a rise that lasted the recent days
+    one_day = (up_day >= jump) & (up_day / sd >= z) if jump is not None else pd.Series(False, index=scored.index)
+    # the judged day carries the rise and every recent day half of it: a lasting change (a steady climb too), not one
+    # big day lifting the average
+    several = ((up_recent >= rise) & (up_recent / (sd * np.sqrt(1.0 / scored['nr'] + 1.0 / scored['nb'])) >= z)
+               & (up_day >= rise) & (scored['rmin'] - scored['bm'] >= rise / 2))
     hits = scored.assign(one_day=one_day)[one_day | several]
     if hits.empty:
         return _empty()

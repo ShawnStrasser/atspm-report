@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Everything a report found** is now in `generate()`'s result, not only what the PDF printed: `held_back_alerts` (each alert type's repeats held back by suppression, with `OngoingSince`), `coordination_alerts_all` (before the per-region listing), `insight_waiting` (every new Timing Insight), `problem_information` (lane closures, timing plan changes, set-up issues) and `email_listing` (which signals and groups each emailed report printed), so a caller can export every issue, not just the emailed ones.
+
+### Changed
+
+- **Held-back measure checks need a lasting change** (all three still off by default). Sudden rise in delay: a rise is told only when the next day of the same kind still has it in the same hours (`measure_checks.STEP_CONFIRM_NEXT_DAY`, `delay_rise_alerts(confirm=)`; the alert names both days). Rising split failures and falling platoon ratio: no one-day rule by default (`jump` None), and every recent day must carry at least half the rise, so one big day no longer lifts the recent average into an alert.
+
 ## 2.1.0 (2026-11-20)
 
 ### Added

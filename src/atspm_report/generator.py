@@ -669,12 +669,12 @@ class ReportGenerator:
               with its map and one chart per recent day that shows the difference; no table. Alerts of groups not
               shown are not held back as told and come up on later runs. Default: 5
             - delay_rise_check_enabled (bool): Alert a phase whose delay per vehicle rose suddenly against the same hours
-              of earlier days of the same kind (measure_checks); needs approach_delay and arrival_on_green over
-              measure_checks.STEP_LOOKBACK_DAYS. Default: False
+              of earlier days of the same kind and still had it the next day of the kind (measure_checks); needs
+              approach_delay and arrival_on_green over measure_checks.STEP_LOOKBACK_DAYS. Default: False
             - split_failure_trend_enabled / platoon_ratio_trend_enabled (bool): Each phase's daily split failures or
-              platoon ratio against its earlier days of the same kind, one bad day or several (measure_checks); needs
-              split_failures or platoon_ratio over historical_window_days, and quietly does nothing before 11 weekdays
-              (5 weekend days) of them. Default: False
+              platoon ratio against its earlier days of the same kind, a rise that lasted several days
+              (measure_checks); needs split_failures or platoon_ratio over historical_window_days, and quietly does
+              nothing before 11 weekdays (5 weekend days) of them. Default: False
             - measure_check_days (int): Most days those three checks judge in one run: the report day and the earlier
               days the last report did not cover (by the detector health history, as its window), so a Monday run after
               a Friday run judges Friday to Sunday. Without that history, all of them. Default: 3
