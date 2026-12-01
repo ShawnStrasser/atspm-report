@@ -615,3 +615,16 @@ def test_delay_note_only_where_delay_per_vehicle_tells_the_harm():
             flat.extend(getattr(element, '_content', [element]))
         return ' '.join(getattr(element, 'text', '') for element in flat)
     assert DELAY_NOTE in section('delay') and DELAY_NOTE not in section('wait')
+
+
+def test_detectors_held_on_together_are_told_as_one_common_failure():
+    # atspm-detector's own words (10069 on 2026-11-30): a wording change upstream must fail here.
+    from atspm_report.atspm_detector_health import common_failure_words, held_together_with
+    from atspm_report.signal_focus import _together
+    reason = ('det 7: Stuck on: held ON 2 times from Sat 12:36, 35 min in total together with det 14, 22, 23 '
+              '(same start and end: a common failure)')
+    assert held_together_with([reason]) == [14, 22, 23]
+    rows = pd.DataFrame({'Detector': [7, 23], 'Reason': [reason, reason.replace('det 7:', 'det 23:').replace('22, 23', '7, 22')]})
+    assert _together(rows) == ' together with det 14 & 22 (same start and end: one common failure, check the cabinet first)'
+    assert common_failure_words(['det 7: Stuck on: held ON 1 time'], [7]) == ''
+    assert common_failure_words([reason], [7, 14, 22, 23]).startswith(' together (same start and end')

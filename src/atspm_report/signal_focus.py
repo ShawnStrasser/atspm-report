@@ -41,7 +41,7 @@ import pandas as pd
 
 from .alarm_processing import FLASH_EVENT_CLASSES, FLASH_INPUT_WORDS, URGENT_FLASH_CLASSES
 from .coordination_holding import CATEGORY as HOLDING_CATEGORY, URGENT, REVIEW
-from .atspm_detector_health import ALERT_TYPE, FAULT_STATUSES, PED, VEHICLE
+from .atspm_detector_health import ALERT_TYPE, FAULT_STATUSES, PED, VEHICLE, common_failure_words
 from .detector_triage import FAULT_KINDS, KIND_WORDS, OTHER_PHASES, PED_KINDS, SERVICE_LOST
 from .focus_overview import phase_words, went_words
 from .health_story import HEADINGS, SILENT_LABELS, _kinds, _when
@@ -219,6 +219,11 @@ def _when_of(row) -> str:
     return _when(kinds[0]['spans'], exact=1, short=True, open_end=kinds[0]['open']) if kinds and kinds[0]['spans'] else ''
 
 
+def _together(rows) -> str:
+    """atspm-detector's common failure for these detectors (see common_failure_words), or ''."""
+    return common_failure_words(rows['Reason'] if 'Reason' in rows else [], rows['Detector'])
+
+
 def _when_of_all(rows) -> str:
     """The same when these rows share it, in brackets: exact times only help when they say one thing."""
     times = {_when_of(row) for _, row in rows.iterrows()}
@@ -380,7 +385,7 @@ def _detector_problems(faults, info=None, counts=None, runs=None, told: set = No
         worded = worded.assign(_event=[_event(row, row['_word']) for _, row in worded.iterrows()])
         # One event's detectors, by what is wrong with them, then what the event was measured to do, once.
         for event, block in ([] if together else worded.groupby('_event', sort=False)):
-            told_lines = [_line(f"Det {_numbers(rows['Detector'])} {words}{_when_of_all(rows)}{_also_words(rows, words)}", CHART_DETECTOR, rows)
+            told_lines = [_line(f"Det {_numbers(rows['Detector'])} {words}{_together(rows)}{_when_of_all(rows)}{_also_words(rows, words)}", CHART_DETECTOR, rows)
                           for words, rows in block.groupby('_word', sort=False)]
             impact = _impact_lines(block.iloc[0], block['Detector'].nunique(), phases, all_phases)
             # A phase that stopped being served is said first, then the detectors that did it.
@@ -389,7 +394,7 @@ def _detector_problems(faults, info=None, counts=None, runs=None, told: set = No
                 told.add((device, event[1]))
         for words, rows in ([] if together else others.assign(
                 _word=[_shown_word(row, LABEL_WORDS.get(row['Label'], row['Label'])) for _, row in others.iterrows()]).groupby('_word', sort=False)):
-            lines.append(_line(f"Det {_numbers(rows['Detector'])} {words}{_when_of_all(rows)}{_also_words(rows, words)}", CHART_DETECTOR, rows))
+            lines.append(_line(f"Det {_numbers(rows['Detector'])} {words}{_together(rows)}{_when_of_all(rows)}{_also_words(rows, words)}", CHART_DETECTOR, rows))
         severity = ('service lost' if (group['Tier'] == SERVICE_LOST).any() else
                     'harm to other phases' if (group['Tier'] == OTHER_PHASES).any() else DETECTORS)
         points = SEVERITY[severity]

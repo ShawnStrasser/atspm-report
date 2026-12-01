@@ -10,7 +10,7 @@ from reportlab.platypus import Table, TableStyle, Paragraph, Image, Spacer
 from reportlab.lib.units import inch
 from reportlab.pdfbase.pdfmetrics import stringWidth
 
-from .atspm_detector_health import PED, VEHICLE, affects_operations, health_table_order, signal_wide_rows
+from .atspm_detector_health import PED, VEHICLE, affects_operations, common_failure_words, health_table_order, signal_wide_rows
 from .preempt_cascade import bus_calls_text
 from .health_story import detector_label, health_story
 
@@ -1494,6 +1494,12 @@ def prepare_atspm_detector_health_table(
         health_story(reason, periods, proof, name_detector=False)
         for reason, periods, proof in zip(result['Reason'], result['Periods'], evidence)
     ]
+    # atspm-detector's common failure: detectors held ON with the same start and end.
+    for index, others in joined_numbers.reindex(result.index).items():
+        if result.loc[index, 'DetectorType'] != PED:
+            words = common_failure_words([result.loc[index, 'Reason']], [int(result.loc[index, 'Detector']), *(others or [])])
+            if words:
+                result.loc[index, story_header] += f" Held ON{words}."
     for index, others in joined_numbers.reindex(result.index).items():
         if others:
             count = len(others)

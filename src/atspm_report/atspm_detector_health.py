@@ -282,6 +282,33 @@ def running_totals(history: pd.DataFrame, report_date) -> pd.DataFrame:
     return pd.DataFrame(rows, columns=columns)
 
 
+# atspm-detector's words for detectors held ON with the same start and end (one common failure, its rule): "together
+# with det 14, 22, 23 (same start and end: a common failure)" in the detector's Reason.
+_HELD_TOGETHER = re.compile(r'together with det ([0-9, ]+) \(same start and end')
+COMMON_FAILURE_WORDS = 'same start and end: one common failure, check the cabinet first'
+
+
+def held_together_with(reasons) -> list:
+    """The detectors atspm-detector found held ON together with these (their Reasons), sorted; [] when none."""
+    mates = set()
+    for reason in reasons:
+        for found in _HELD_TOGETHER.findall(str(reason or '')):
+            mates.update(int(n) for n in re.findall(r'[0-9]+', found))
+    return sorted(mates)
+
+
+def common_failure_words(reasons, own) -> str:
+    """' together with det 14 & 22 (same start and end: one common failure, check the cabinet first)' for detectors
+    atspm-detector found held ON together, naming those not among `own`; '' when it found none (user, 2026-12-01)."""
+    mates = held_together_with(reasons)
+    if not mates:
+        return ''
+    others = [n for n in mates if n not in {int(o) for o in own}]
+    names = '' if not others else ' with det ' + (str(others[0]) if len(others) == 1 else
+                                                   ', '.join(map(str, others[:-1])) + ' & ' + str(others[-1]))
+    return f" together{names} ({COMMON_FAILURE_WORDS})"
+
+
 # Heading of a vehicle finding in the report's text.
 LABEL_HEADING = {
     'stuck on': 'Stuck on', 'stuck on (together)': 'Stuck on', 'count zone held ON': 'Stuck on',
