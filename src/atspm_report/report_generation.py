@@ -44,7 +44,7 @@ from .coordination_check import (
 )
 from .signal_focus import SECTION_TITLE as SIGNAL_FOCUS_TITLE, SERVICE_ROW as FOCUS_SERVICE_ROW
 from .detector_triage import URGENT_COLOUR
-from . import measure_checks, timing_insights
+from . import measure_checks, measure_section, timing_insights
 from .utils import log_message
 
 # Repeat alerts are normally held back so they do not crowd out new ones. When the
@@ -61,19 +61,18 @@ HEADING_ROOM = 2.0*inch
 
 
 def _measure_sections(alerts, ongoing, signals_df, region, max_rows, ongoing_limit, waiting=None) -> list:
-    """(title, rows, total, ongoing rows, ongoing total) of each section of the checks on atspm's per-phase measures, in
-    report order: the delay rise, the two trends and the lasting rise in split failures. waiting: every ongoing alert, for the ongoing totals when the
-    rotation cut them (see _waiting_total)."""
+    """[(title, rows, total, ongoing rows, ongoing total)] of the one section of the checks on atspm's per-phase measures,
+    Performance Measure Changes: every check's alerts in one table (measure_section). waiting: every ongoing alert, for the
+    ongoing totals when the rotation cut them (see _waiting_total)."""
     alerts, ongoing = alerts or {}, ongoing or {}
-    sections = []
-    for alert_type in (measure_checks.DELAY_RISE, measure_checks.SPLIT_FAIL_TREND, measure_checks.PLATOON_TREND,
-                       measure_checks.SPLIT_FAIL_CHANGE):
-        rows, total = measure_checks.prepare_measure_table(alerts.get(alert_type), signals_df, region, max_rows)
-        later, total_later = measure_checks.prepare_measure_table(ongoing.get(alert_type), signals_df, region, ongoing_limit)
-        total_later = _waiting_total(waiting, alert_type, total_later, lambda frame: measure_checks.prepare_measure_table(
-            frame, signals_df, region, 1))
-        sections.append((measure_checks.SECTION_TITLES[alert_type], rows, total, later, total_later))
-    return sections
+    rows, total = measure_section.prepare_table(alerts, signals_df, region, max_rows)
+    later, _ = measure_section.prepare_table(ongoing, signals_df, region, ongoing_limit)
+    # each check's own ongoing total (rotated or not), added up
+    total_later = sum(
+        _waiting_total(waiting, alert_type, measure_section.prepare_table({alert_type: ongoing.get(alert_type)}, signals_df, region, 1)[1],
+                       lambda frame, alert_type=alert_type: measure_section.prepare_table({alert_type: frame}, signals_df, region, 1))
+        for alert_type in measure_section.alert_types())
+    return [(measure_section.SECTION_TITLE, rows, total, later, total_later)]
 
 
 def _insight_sections(alerts, ongoing, signals_df, region, rows, figures, ongoing_figures, styles, waiting,
@@ -1545,9 +1544,10 @@ def _generate_pdf_report(
             ongoing_content.extend([Paragraph(COORDINATION_TITLE, styles['SubsectionHeading']), Spacer(1, 0.1*inch)]
                                    + _coordination_group_flowables(ongoing_coordination_groups, styles))
 
-        # Sections: checks on atspm's per-phase measures (each off unless switched on). Signal Focus does not tell these.
+        # Section: Performance Measure Changes, every check on atspm's per-phase measures in one table. A signal in Signal
+        # Focus has them told there, so it leaves this table as it leaves the others.
         for title, rows, total, ongoing_rows, total_ongoing in _measure_sections(
-                measure_alerts, ongoing_alerts, all_signals_df, region, max_table_rows, rotated_limit,
+                measure_alerts, ongoing_alerts, signals_df, region, max_table_rows, rotated_limit,
                 waiting=ongoing_waiting):
             if not rows.empty:
                 content.append(Paragraph(title, styles['SectionHeading']))

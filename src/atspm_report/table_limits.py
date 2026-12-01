@@ -18,7 +18,7 @@ import pandas as pd
 
 from .atspm_detector_health import ALERT_TYPE as DETECTOR_HEALTH, FAULT_STATUSES, affects_operations
 from .preempt_cascade import SECTION_EV
-from .measure_checks import DELAY_RISE, PLATOON_TREND, SPLIT_FAIL_CHANGE, SPLIT_FAIL_TREND
+from .measure_checks import MEASURE_ALERT_TYPES
 from . import timing_insights
 
 STATE_COLUMNS = ['AlertType', 'Key', 'LastShown']
@@ -36,10 +36,7 @@ SEVERITY = {
     DETECTOR_HEALTH: ('Score', False),                # detector health score: lower is worse
     timing_insights.ALERT_TYPE: ('Severity', True),   # hours a day in the state (gap-outs a day for Premature Gap-Out)
     # The measure checks have no one measure of how bad: every alert weighs 1.
-    DELAY_RISE: None,
-    SPLIT_FAIL_TREND: None,
-    PLATOON_TREND: None,
-    SPLIT_FAIL_CHANGE: None,
+    **{alert_type: None for alert_type in MEASURE_ALERT_TYPES},
 }
 
 # The two Detector Health tables with the urgency tiers (labels of the rotation's tables).

@@ -8,8 +8,8 @@ Sudden rise in delay per vehicle (delay_rise_alerts). Each hour of a judged day,
 earlier days of the same kind (weekdays, Saturdays, Sundays; holidays left out, and no check on a holiday). An hour is
 flagged when delay per vehicle is STEP_MIN_RISE_SECONDS and STEP_MIN_RISE_SHARE over the average of those days, on
 STEP_MIN_BASELINE_DAYS or more of them, and STEP_MIN_SD standard deviations above them (the spread taken as at least
-STEP_SD_FLOOR_SECONDS). A phase alerts with STEP_MIN_FLAGGED_HOURS or more flagged hours in the day. Arrivals on green and
-the platoon ratio are told as supporting evidence when the platoon ratio fell too (STEP_PLATOON_DROP and STEP_MIN_SD, its
+STEP_SD_FLOOR_SECONDS). A phase alerts with STEP_MIN_FLAGGED_HOURS or more flagged hours in the day. The platoon
+ratio (not arrivals on green, since 2026-11-30) is told as supporting evidence when the platoon ratio fell too (STEP_PLATOON_DROP and STEP_MIN_SD, its
 spread at least STEP_PLATOON_SD_FLOOR) in half or more of the flagged hours: alone it flagged 8 to 10 signals a day, so it
 never raises the alert. These are the study's numbers (2026-11-16, ODOT data 11-09 to 11-15). It needs 3 to 5 days of the
 same kind before it can judge an hour, so weekends start after three weekends of data.
@@ -80,8 +80,13 @@ DELAY_RISE = 'delay_rise'
 SPLIT_FAIL_TREND = 'split_failure_trend'
 PLATOON_TREND = 'platoon_ratio_trend'
 SPLIT_FAIL_CHANGE = 'split_failure_change'
-SECTION_TITLES = {DELAY_RISE: 'Sudden Rise in Delay', SPLIT_FAIL_TREND: 'Rising Split Failures',
-                  PLATOON_TREND: 'Falling Platoon Ratio', SPLIT_FAIL_CHANGE: 'Lasting Rise in Split Failures'}
+DELAY_CHANGE = 'delay_change'
+PLATOON_CHANGE = 'platoon_ratio_change'
+SECTION_TITLES = {DELAY_RISE: 'Sudden Rise in Delay', DELAY_CHANGE: 'Lasting Rise in Delay',
+                  SPLIT_FAIL_CHANGE: 'Lasting Rise in Split Failures', SPLIT_FAIL_TREND: 'Rising Split Failures',
+                  PLATOON_CHANGE: 'Lasting Fall in Platoon Ratio', PLATOON_TREND: 'Falling Platoon Ratio'}
+# Every measure-check alert type, in report order.
+MEASURE_ALERT_TYPES = [DELAY_RISE, DELAY_CHANGE, SPLIT_FAIL_CHANGE, SPLIT_FAIL_TREND, PLATOON_CHANGE, PLATOON_TREND]
 ID_COLUMNS = ['DeviceId', 'Phase']
 
 # ---- Sudden rise in delay per vehicle: the study's proposal (2026-11-16, ODOT data 11-09 to 11-15) ------------------------
@@ -122,6 +127,18 @@ CHANGE_MIN_DAYS = 5                 # days with a value on each side
 CHANGE_HOLD_DAYS = 2                # the first 2 and the last 2 days of the week after both nearer the new level
 CHANGE_MIN_RISE = 0.10              # of cycles, week after against week before
 CHANGE_MIN_CYCLES = 30
+# Lasting rise in delay per vehicle: one value per phase, period of the day and day (study of 2026-11-30: one value a
+# day found 1 of 5 real rises, as most rise in some hours only)
+DELAY_CHANGE_PERIODS = ((0, 6), (6, 10), (10, 15), (15, 19), (19, 24))
+DELAY_CHANGE_SCORE_THRESHOLD = 20.0
+DELAY_CHANGE_MIN_RISE_SECONDS = 5.0
+DELAY_CHANGE_MIN_RISE_SHARE = 0.5
+DELAY_CHANGE_MIN_VEHICLES = 60      # in the period of the day, its fault-free hours
+# Lasting fall in platoon ratio: coordinated hours only, from PLATOON_FROM
+PLATOON_CHANGE_SCORE_THRESHOLD = 15.0
+PLATOON_CHANGE_MIN_FALL = 0.2
+PLATOON_CHANGE_MIN_ARRIVALS = 300
+PLATOON_CHANGE_MIN_HOURS = 4        # coordinated, fault-free hours in the day (a signal coordinated an hour or two is noise)
 
 ALERT_COLUMNS = ['DeviceId', 'Date', 'Phase', 'Text', 'Hours', 'Value', 'Usual']
 
@@ -350,9 +367,8 @@ def _delay_rise_day(approach_delay, arrival_on_green, day, faults, platoon_ratio
         text = (f"Delay per vehicle on phase {int(row.Phase)} rose to {row.Value:.0f} s from {row.Usual:.0f} s in the same "
                 f"hours of {_kind_days(day, baseline[-int(row.days):])} ({len(row.Hours)} hours: {_hour_spans(row.Hours)})"
                 f"{held}.")
-        if row.platoon_hours * 2 >= len(row.Hours) and pd.notna(row.Aog) and pd.notna(row.AogUsual):
-            text += (f" Arrivals on green fell too, from {row.AogUsual:.0f} % to {row.Aog:.0f} % "
-                     f"(platoon ratio {row.PrUsual:.2f} to {row.Pr:.2f}).")
+        if row.platoon_hours * 2 >= len(row.Hours) and pd.notna(row.Pr) and pd.notna(row.PrUsual):
+            text += f" Platoon ratio fell too, from {row.PrUsual:.2f} to {row.Pr:.2f}."
         others = _other_phase_faults(faults, row.DeviceId, row.Phase, day, row.Hours)
         if others:
             text += (f" A detector of phase{'s' if len(others) > 1 else ''} {' and '.join(map(str, others))} had a known "
@@ -557,6 +573,43 @@ def _change_lag_days() -> int:
     return CHANGE_WINDOW_DAYS // 2 + CHANGE_MIN_SEPARATION_DAYS - 1
 
 
+def _change_days(report_day, check_days) -> tuple:
+    """({change day: the judged day that tells it}, start, end of the days to read): a week more than the week before, so
+    a holiday or a missing day at the start does not leave the change unscored."""
+    lag, half = _change_lag_days(), CHANGE_WINDOW_DAYS // 2
+    changes = {d - pd.Timedelta(days=lag): d for d in judged_days(report_day, check_days)}
+    return changes, min(changes) - pd.Timedelta(days=half + 7), pd.Timestamp(report_day).normalize() + pd.Timedelta(days=1)
+
+
+def _lasting_changes(daily: pd.DataFrame, groups: list, changes: dict, threshold: float, worse) -> pd.DataFrame:
+    """traffic_anomaly.changepoint on daily (groups, Date, v; holidays already out): the changes on the days of `changes`
+    whose week after both on average and on its middle day is worse than the week before (worse(before, after) on the
+    averages and on the middle days: one big day in a noisy phase lifts the week's average and its spread, not its
+    middle; 04007 phase 5, 54 % on 11-21 alone). Columns groups, Date, avg_before, avg_after."""
+    from traffic_anomaly import changepoint
+    if daily.empty:
+        return pd.DataFrame()
+    found = changepoint(daily[groups + ['Date', 'v']], 'Date', 'v', groups, rolling_window_days=CHANGE_WINDOW_DAYS,
+                        robust=False, score_threshold=threshold, min_separation_days=CHANGE_MIN_SEPARATION_DAYS,
+                        min_samples=CHANGE_MIN_DAYS, recent_days_for_validation=CHANGE_HOLD_DAYS)
+    found = found.assign(Date=pd.to_datetime(found['Date']).dt.normalize())
+    found = found[found['Date'].isin(list(changes))]
+    found = found[[bool(worse(b, a)) for b, a in zip(found['avg_before'], found['avg_after'])]]
+    if found.empty:
+        return found
+    week = pd.Timedelta(days=CHANGE_WINDOW_DAYS // 2)
+    days = daily.merge(found[groups].drop_duplicates(), on=groups)
+
+    def middle_worse(r) -> bool:
+        x = days
+        for g in groups:
+            x = x[x[g] == getattr(r, g)]
+        before = x.loc[(x['Date'] >= r.Date - week) & (x['Date'] < r.Date), 'v'].median()
+        after = x.loc[(x['Date'] >= r.Date) & (x['Date'] < r.Date + week), 'v'].median()
+        return bool(worse(before, after))
+    return found[[middle_worse(r) for r in found.itertuples()]].reset_index(drop=True)
+
+
 def split_failure_change_alerts(split_failures, report_day, faults: Optional[pd.DataFrame] = None,
                                 devices: Optional[list] = None, check_days: int = 1) -> pd.DataFrame:
     """Phases whose share of failed cycles stepped up and stayed up (traffic_anomaly.changepoint on one value per phase
@@ -566,12 +619,7 @@ def split_failure_change_alerts(split_failures, report_day, faults: Optional[pd.
     CHANGE_MIN_CYCLES cycles and days its zones fail overnight (TREND_NIGHT_SPLIT_FAIL_SHARE)."""
     if report_day is None or not mi.present(split_failures):
         return _empty()
-    from traffic_anomaly import changepoint
-    lag, half = _change_lag_days(), CHANGE_WINDOW_DAYS // 2
-    judged = judged_days(report_day, check_days)
-    changes = {d - pd.Timedelta(days=lag): d for d in judged}
-    # a week more than the week before: a holiday or a missing day at the start must not leave the change unscored
-    start, end = min(changes) - pd.Timedelta(days=half + 7), pd.Timestamp(report_day).normalize() + pd.Timedelta(days=1)
+    changes, start, end = _change_days(report_day, check_days)
     hours = mi.hourly_split_failures(split_failures, start, end, devices)
     if hours.empty:
         return _empty()
@@ -597,23 +645,8 @@ def split_failure_change_alerts(split_failures, report_day, faults: Optional[pd.
     daily = daily[~daily['Date'].dt.date.isin(off)]
     if daily.empty:
         return _empty()
-    found = changepoint(daily, 'Date', 'v', ['DeviceId', 'Phase'], rolling_window_days=CHANGE_WINDOW_DAYS, robust=False,
-                        score_threshold=CHANGE_SCORE_THRESHOLD, min_separation_days=CHANGE_MIN_SEPARATION_DAYS,
-                        min_samples=CHANGE_MIN_DAYS, recent_days_for_validation=CHANGE_HOLD_DAYS)
-    found = found.assign(Date=pd.to_datetime(found['Date']).dt.normalize())
-    found = found[(found['avg_diff'] >= CHANGE_MIN_RISE) & found['Date'].isin(list(changes))]
-    if found.empty:
-        return _empty()
-    # the middle day of the week after CHANGE_MIN_RISE over the middle day of the week before too: one big day in a
-    # noisy phase lifts the week's average and its variance, not its middle (04007 phase 5, 54 % on 11-21 alone)
-    half_week = pd.Timedelta(days=half)
-
-    def middle_rise(r) -> float:
-        x = daily[(daily['DeviceId'] == r.DeviceId) & (daily['Phase'] == r.Phase)]
-        before = x.loc[(x['Date'] >= r.Date - half_week) & (x['Date'] < r.Date), 'v']
-        after = x.loc[(x['Date'] >= r.Date) & (x['Date'] < r.Date + half_week), 'v']
-        return after.median() - before.median()
-    found = found[[middle_rise(r) >= CHANGE_MIN_RISE for r in found.itertuples()]]
+    found = _lasting_changes(daily, ['DeviceId', 'Phase'], changes, CHANGE_SCORE_THRESHOLD,
+                             lambda before, after: after - before >= CHANGE_MIN_RISE)
     if found.empty:
         return _empty()
     out = pd.DataFrame({
@@ -621,6 +654,111 @@ def split_failure_change_alerts(split_failures, report_day, faults: Optional[pd.
         'Phase': found['Phase'].astype(int).values,
         'Text': [f"Phase {int(r.Phase)} has left a queue on {100 * r.avg_after:.0f} % of cycles since {_day_label(r.Date)}, "
                  f"against {100 * r.avg_before:.0f} % in the week before, and it held for the week after." for r in found.itertuples()],
+        'Hours': [[] for _ in range(len(found))], 'Value': found['avg_after'].values, 'Usual': found['avg_before'].values})
+    return _latest_per_phase([out[ALERT_COLUMNS]], report_day)
+
+
+def delay_change_alerts(approach_delay, arrival_on_green, report_day, faults: Optional[pd.DataFrame] = None,
+                        devices: Optional[list] = None, check_days: int = 1) -> pd.DataFrame:
+    """Phases whose delay per vehicle stepped up in a period of the day (DELAY_CHANGE_PERIODS) and stayed up, as
+    split_failure_change_alerts: one value per phase, period and day (hours an advance zone of the phase faulted left
+    out, the rest kept; the period counts with DELAY_CHANGE_MIN_VEHICLES and half its vehicles left), holidays out,
+    changepoint score over DELAY_CHANGE_SCORE_THRESHOLD, the week after DELAY_CHANGE_MIN_RISE_SECONDS and
+    DELAY_CHANGE_MIN_RISE_SHARE over the week before (average and middle day). One row per phase, its biggest rise; Hours
+    the hours of every period that rose. Told _change_lag_days() after the change. Study of 2026-11-30: found 08075,
+    2C007 and 11020 (real), not 01050 (one afternoon); 10 signals in 7 days of changes, the 5 reviewed all real."""
+    if report_day is None or not (mi.present(approach_delay) and mi.present(arrival_on_green)):
+        return _empty()
+    changes, start, end = _change_days(report_day, check_days)
+    hours = mi.hourly_delay(approach_delay, arrival_on_green, start, end, devices)
+    if hours.empty:
+        return _empty()
+    period = ' '.join(f"WHEN hour(h.hr) < {b} THEN {k}" for k, (_, b) in enumerate(DELAY_CHANGE_PERIODS))
+    con = mi.connect()
+    try:
+        con.register('h', hours)
+        con.register('faults', faults if faults is not None else mi.fault_spans())
+        daily = con.execute(f"""
+            WITH x AS (SELECT h.*, CAST(h.hr AS DATE) AS Date, CASE {period} END AS Period,
+                              {mi.masked_sql('h', mi.ADVANCE)} AS bad FROM h)
+            SELECT DeviceId, Phase, Period, CAST(Date AS TIMESTAMP) AS Date,
+                   sum(dsum) FILTER (WHERE NOT bad) / sum(veh) FILTER (WHERE NOT bad) AS v
+            FROM x GROUP BY ALL
+            HAVING sum(veh) FILTER (WHERE NOT bad) >= greatest({DELAY_CHANGE_MIN_VEHICLES}, 0.5 * sum(veh))
+        """).df()
+    finally:
+        con.close()
+    off = set(mi.holidays(start, end))
+    daily = daily.assign(DeviceId=daily['DeviceId'].astype(str), Phase=daily['Phase'].astype(int),
+                         Period=daily['Period'].astype(int), Date=pd.to_datetime(daily['Date']).astype('datetime64[us]'))
+    daily = daily[~daily['Date'].dt.date.isin(off)]
+    found = _lasting_changes(daily, ['DeviceId', 'Phase', 'Period'], changes, DELAY_CHANGE_SCORE_THRESHOLD,
+                             lambda b, a: a - b >= DELAY_CHANGE_MIN_RISE_SECONDS and a - b >= DELAY_CHANGE_MIN_RISE_SHARE * b)
+    if found.empty:
+        return _empty()
+    found = found.assign(rise=found['avg_after'] - found['avg_before'])
+    rows = []
+    for (device, phase), g in found.groupby(['DeviceId', 'Phase']):
+        top = g.sort_values('rise').iloc[-1]
+        first, last = DELAY_CHANGE_PERIODS[int(top.Period)]
+        hours_of = sorted(h for p in g['Period'] for h in range(*DELAY_CHANGE_PERIODS[int(p)]))
+        others = [_hour_spans(range(*DELAY_CHANGE_PERIODS[int(p)])) for p in sorted(g['Period']) if p != top.Period]
+        text = (f"Delay per vehicle on phase {int(phase)} has been {top.avg_after:.0f} s from {first}:00 to {last}:00 since "
+                f"{_day_label(top.Date)}, against {top.avg_before:.0f} s in the week before, and it held for the week after.")
+        if others:
+            text += f" It rose in {' and '.join(others)} too."
+        rows.append({'DeviceId': str(device), 'Date': changes[top.Date], 'Phase': int(phase), 'Text': text,
+                     'Hours': hours_of, 'Value': top.avg_after, 'Usual': top.avg_before})
+    return _latest_per_phase([pd.DataFrame(rows)[ALERT_COLUMNS]], report_day)
+
+
+def platoon_change_alerts(platoon_ratio, report_day, faults: Optional[pd.DataFrame] = None, coordination=None,
+                          devices: Optional[list] = None, check_days: int = 1) -> pd.DataFrame:
+    """Phases whose platoon ratio fell and stayed down, as split_failure_change_alerts: one value per phase and day from
+    its coordinated hours only (coordination_agg; none without it) from PLATOON_FROM, hours an advance zone faulted left
+    out, the day counting with PLATOON_CHANGE_MIN_HOURS such hours and PLATOON_CHANGE_MIN_ARRIVALS arrivals (a signal
+    coordinated an hour or two a day, or only on weekdays, gives no weekend values and little noise); holidays out; the
+    week after PLATOON_CHANGE_MIN_FALL under the week before (average and middle day). Only a fall: more traffic
+    arriving on green is not a problem to tell. Quiet until a week before and a week after PLATOON_FROM exist."""
+    if report_day is None or not mi.present(platoon_ratio):
+        return _empty()
+    changes, start, end = _change_days(report_day, check_days)
+    start = max(start, PLATOON_FROM)
+    if start >= end:
+        return _empty()
+    hours = mi.hourly_platoon(platoon_ratio, start, end, devices)
+    coordinated = _coordinated_hours(coordination, start, end, devices)
+    if hours.empty or coordinated.empty:
+        return _empty()
+    con = mi.connect()
+    try:
+        con.register('h_all', hours.assign(hr=pd.to_datetime(hours['hr']).astype('datetime64[us]')))
+        con.register('k', coordinated)
+        con.register('faults', faults if faults is not None else mi.fault_spans())
+        daily = con.execute(f"""
+            WITH h AS (SELECT h_all.* FROM h_all SEMI JOIN k USING (DeviceId, hr) WHERE h_all.gs > 0),
+            x AS (SELECT h.*, CAST(h.hr AS DATE) AS Date FROM h WHERE NOT {mi.masked_sql('h', mi.ADVANCE)})
+            SELECT DeviceId, Phase, CAST(Date AS TIMESTAMP) AS Date,
+                   sum(gre) / sum(arr) / (sum(gs) / (sum(bins) * {mi.BIN_SECONDS}.0)) AS v
+            FROM x GROUP BY ALL
+            HAVING count(*) >= {PLATOON_CHANGE_MIN_HOURS} AND sum(arr) >= {PLATOON_CHANGE_MIN_ARRIVALS}
+        """).df()
+    finally:
+        con.close()
+    off = set(mi.holidays(start, end))
+    daily = daily.assign(DeviceId=daily['DeviceId'].astype(str), Phase=daily['Phase'].astype(int),
+                         Date=pd.to_datetime(daily['Date']).astype('datetime64[us]'))
+    daily = daily[~daily['Date'].dt.date.isin(off) & daily['v'].notna()]
+    found = _lasting_changes(daily, ['DeviceId', 'Phase'], changes, PLATOON_CHANGE_SCORE_THRESHOLD,
+                             lambda b, a: b - a >= PLATOON_CHANGE_MIN_FALL)
+    if found.empty:
+        return _empty()
+    out = pd.DataFrame({
+        'DeviceId': found['DeviceId'].astype(str).values, 'Date': [changes[d] for d in found['Date']],
+        'Phase': found['Phase'].astype(int).values,
+        'Text': [f"Phase {int(r.Phase)} platoon ratio has been {r.avg_after:.2f} in coordinated hours since "
+                 f"{_day_label(r.Date)}, against {r.avg_before:.2f} in the week before, and it held for the week after "
+                 f"(1.0 is traffic arriving at random; lower, more of it arrives on red)." for r in found.itertuples()],
         'Hours': [[] for _ in range(len(found))], 'Value': found['avg_after'].values, 'Usual': found['avg_before'].values})
     return _latest_per_phase([out[ALERT_COLUMNS]], report_day)
 

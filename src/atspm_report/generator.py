@@ -138,10 +138,10 @@ from .coordination_check import (
     create_coordination_plots,
     reset_base_map,
 )
-from . import measure_inputs
+from . import measure_checks, measure_inputs
 from .measure_checks import (
-    DELAY_RISE, PLATOON_TREND, SPLIT_FAIL_CHANGE, SPLIT_FAIL_TREND, delay_rise_alerts, split_failure_change_alerts,
-    trend_alerts,
+    DELAY_CHANGE, DELAY_RISE, PLATOON_CHANGE, PLATOON_TREND, SPLIT_FAIL_CHANGE, SPLIT_FAIL_TREND, delay_change_alerts,
+    delay_rise_alerts, platoon_change_alerts, split_failure_change_alerts, trend_alerts,
     STEP_LOOKBACK_DAYS as DELAY_RISE_LOOKBACK_DAYS,
 )
 from . import timing_insights
@@ -274,6 +274,8 @@ TODAY_SO_FAR_OFF = {
     'split_failure_trend_enabled': False,
     'platoon_ratio_trend_enabled': False,
     'split_failure_change_enabled': False,
+    'delay_change_enabled': False,
+    'platoon_ratio_change_enabled': False,
     timing_insights.CONFIG_SWITCH: False,
     'preempt_false_calls_enabled': False,
 }
@@ -516,6 +518,8 @@ ALERT_CONFIG = {
     SPLIT_FAIL_TREND: {'id_cols': ['DeviceId', 'Phase'], 'file_suffix': 'split_failure_trend_alerts'},
     PLATOON_TREND: {'id_cols': ['DeviceId', 'Phase'], 'file_suffix': 'platoon_ratio_trend_alerts'},
     SPLIT_FAIL_CHANGE: {'id_cols': ['DeviceId', 'Phase'], 'file_suffix': 'split_failure_change_alerts'},
+    DELAY_CHANGE: {'id_cols': ['DeviceId', 'Phase'], 'file_suffix': 'delay_change_alerts'},
+    PLATOON_CHANGE: {'id_cols': ['DeviceId', 'Phase'], 'file_suffix': 'platoon_ratio_change_alerts'},
     # Timing Insights (timing_insights): how each phase uses its green; Phase 0 for Max Capacity (the whole signal).
     timing_insights.ALERT_TYPE: {'id_cols': timing_insights.ID_COLUMNS, 'file_suffix': 'timing_insight_alerts'},
 }
@@ -686,6 +690,14 @@ class ReportGenerator:
               or more and held for the week after (a changepoint, traffic_anomaly.changepoint, a week before against a
               week after; measure_checks.split_failure_change_alerts); told 9 days after the change. Needs
               split_failures over the 23 days before the report day. Default: False
+            - delay_change_enabled (bool): The same for delay per vehicle in a period of the day (0-6, 6-10, 10-15,
+              15-19, 19-24 h): a rise of 5 s and half or more that held for the week after
+              (measure_checks.delay_change_alerts). Needs approach_delay and arrival_on_green over the 23 days before
+              the report day. Default: False
+            - platoon_ratio_change_enabled (bool): The same for a fall of 0.2 or more in the platoon ratio of
+              coordinated hours, from 2026-11-16 (measure_checks.platoon_change_alerts; quiet until a week before and
+              after a change exist). Needs platoon_ratio and coordination_agg over the 23 days before the report day.
+              Default: False
             - measure_check_days (int): Most days those three checks judge in one run: the report day and the earlier
               days the last report did not cover (by the detector health history, as its window), so a Monday run after
               a Friday run judges Friday to Sunday. Without that history, all of them. Default: 3
@@ -804,6 +816,8 @@ class ReportGenerator:
             'split_failure_trend_enabled': False,
             'platoon_ratio_trend_enabled': False,
             'split_failure_change_enabled': False,
+            'delay_change_enabled': False,
+            'platoon_ratio_change_enabled': False,
             'measure_check_days': 3,
             # Timing Insights: off until approved.
             timing_insights.CONFIG_SWITCH: False,
@@ -1451,7 +1465,7 @@ class ReportGenerator:
 
         # Checks on atspm's per-phase measures, each behind its own switch; none takes part in Signal Focus.
         measure_devices = signals['DeviceId'].astype(str).unique().tolist()
-        for alert_type in (DELAY_RISE, SPLIT_FAIL_TREND, PLATOON_TREND, SPLIT_FAIL_CHANGE, timing_insights.ALERT_TYPE):
+        for alert_type in (*measure_checks.MEASURE_ALERT_TYPES, timing_insights.ALERT_TYPE):
             new_alerts[alert_type] = pd.DataFrame()
         if report_day is not None:
             # The report day and the earlier days the last report did not cover (a Monday run judges Friday to Sunday).
@@ -1476,6 +1490,15 @@ class ReportGenerator:
                 log_message("Checking for lasting rises in split failures...", 1, verbosity)
                 new_alerts[SPLIT_FAIL_CHANGE] = split_failure_change_alerts(split_failures, report_day, measure_faults,
                                                                             devices=measure_devices, check_days=check_days)
+            if self.config['delay_change_enabled'] and approach_delay is not None and arrival_on_green is not None:
+                log_message("Checking for lasting rises in delay per vehicle...", 1, verbosity)
+                new_alerts[DELAY_CHANGE] = delay_change_alerts(approach_delay, arrival_on_green, report_day, measure_faults,
+                                                               devices=measure_devices, check_days=check_days)
+            if self.config['platoon_ratio_change_enabled'] and platoon_ratio is not None:
+                log_message("Checking for lasting falls in platoon ratio...", 1, verbosity)
+                new_alerts[PLATOON_CHANGE] = platoon_change_alerts(platoon_ratio, report_day, measure_faults,
+                                                                   coordination=coordination_agg, devices=measure_devices,
+                                                                   check_days=check_days)
             if self.config[timing_insights.CONFIG_SWITCH] and split_failures is not None and not _is_empty(terminations):
                 log_message("Checking timing insights (green use by phase)...", 1, verbosity)
                 # the measure faults with the count zones too (Downstream Bottleneck reads them)
@@ -1942,8 +1965,7 @@ class ReportGenerator:
             coordination_alerts_df=final_alerts.get(COORDINATION),
             coordination_figures=coordination_figures,
             ongoing_coordination_figures=ongoing_coordination_figures,
-            measure_alerts={alert_type: final_alerts.get(alert_type) for alert_type in
-                            (DELAY_RISE, SPLIT_FAIL_TREND, PLATOON_TREND, SPLIT_FAIL_CHANGE)},
+            measure_alerts={alert_type: final_alerts.get(alert_type) for alert_type in measure_checks.MEASURE_ALERT_TYPES},
             insight_alerts=final_alerts.get(timing_insights.ALERT_TYPE),
             insight_waiting=insight_waiting,
             maxout_hourly=maxout_hourly,

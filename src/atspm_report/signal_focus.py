@@ -45,6 +45,7 @@ from .atspm_detector_health import ALERT_TYPE, FAULT_STATUSES, PED, VEHICLE
 from .detector_triage import FAULT_KINDS, KIND_WORDS, OTHER_PHASES, PED_KINDS, SERVICE_LOST
 from .focus_overview import phase_words, went_words
 from .health_story import HEADINGS, SILENT_LABELS, _kinds, _when
+from . import measure_section
 from .preempt_cascade import DIRECTION_BUS_INTERRUPTED, DIRECTION_FALSE_CALLS, SECTION_RAIL, SECTION_TSP
 from .table_generation import ONGOING_SINCE_COLUMN, _format_conflict_pair, _format_clearance_movement
 
@@ -55,6 +56,10 @@ DETECTORS, PED_CATEGORY, SKIPS, MAX_OUTS, CONFLICTS, CLEARANCE, PREEMPT, ALARMS,
     'Detectors', 'Ped', 'Phase skips', 'Max outs', 'Conflicts', 'Clearance', 'Preempt', 'Alarms', 'Missing data')
 # Coordination holding (coordination_holding_enabled).
 COORDINATION = HOLDING_CATEGORY
+# The checks on atspm's per-phase measures (measure_section), all of them one area. A signal with nothing else never
+# comes here for them (one area never qualifies), but they count beside its other problems and belong with a detector or
+# button fault on the same phase.
+MEASURES = 'Performance measures'
 HARM_ROW, OTHER_DETECTORS_ROW, INFORMATION_ROW = 'Detector problems with worse operations during the fault', 'Other detector problems', 'For information'
 # A detector fault that left its phase's green unserved: the first row, in red (user, 2026-11-23). Ped walks lost are not this.
 SERVICE_ROW = 'PHASE STOPPED SERVING'
@@ -65,7 +70,7 @@ SEVERITY = {
     CONFLICTS: 5.0,
     'preempt fault': 4.0, 'flash alarm': 4.0, 'service lost': 4.0,
     'harm to other phases': 3.0, SKIPS: 3.0,
-    MAX_OUTS: 2.0, 'preempt change': 2.0, ALARMS: 2.0, 'coordination urgent': 2.0,
+    MAX_OUTS: 2.0, MEASURES: 2.0, 'preempt change': 2.0, ALARMS: 2.0, 'coordination urgent': 2.0,
     DETECTORS: 1.0, PED_CATEGORY: 1.0, 'skips rare': 1.0, COORDINATION: 1.0,
     MISSING: 0.0,
 }
@@ -86,11 +91,11 @@ MIN_SCORE = 7.0
 MIN_TYPES = 3
 # A detector or button fault belongs with max outs, skips or another fault on a phase they share.
 FAULT_CATEGORIES = frozenset({DETECTORS, PED_CATEGORY})
-PHASE_CATEGORIES = frozenset({MAX_OUTS, SKIPS})
+PHASE_CATEGORIES = frozenset({MAX_OUTS, SKIPS, MEASURES})
 # What an area's score is worth by how many days before the most recent day of data its latest new problem was; older still counts the last.
 RECENCY_WEIGHTS = (1.0, 0.5, 0.25)
 # The table's rows, and so the charts' order, with Missing data always last.
-ROW_ORDER = [SERVICE_ROW, HARM_ROW, MAX_OUTS, SKIPS, CONFLICTS, CLEARANCE, PREEMPT, ALARMS, COORDINATION, PED_CATEGORY, OTHER_DETECTORS_ROW, INFORMATION_ROW, MISSING]
+ROW_ORDER = [SERVICE_ROW, HARM_ROW, MAX_OUTS, SKIPS, MEASURES, CONFLICTS, CLEARANCE, PREEMPT, ALARMS, COORDINATION, PED_CATEGORY, OTHER_DETECTORS_ROW, INFORMATION_ROW, MISSING]
 PREEMPT_CHANGES = ('Increase', 'Decrease')
 FLASH_ALARMS = ('MMU Flash', 'Flash - MMU', 'Flash - Fault Monitor')
 LABEL_WORDS = {'stuck on (together)': 'stuck on', 'count zone held ON': 'stuck on', 'counts dropped': 'counts fall',
@@ -652,6 +657,20 @@ def _alarm_problems(frame, conflicts=frozenset()) -> list:
     return problems
 
 
+def _measure_problems(frames: dict) -> list:
+    """frames: measure-check alert type -> its rows (_combined). One problem per signal for all of them, a line per alert,
+    worded by measure_section.focus_line (the measure, phase, value before and now, and the day), with no chart."""
+    rows = [frame.assign(_type=alert_type) for alert_type, frame in frames.items() if frame is not None and not frame.empty]
+    if not rows:
+        return []
+    every = pd.concat(rows, ignore_index=True)
+    problems = []
+    for device, group in every.groupby('DeviceId', sort=False):
+        lines = [_line(measure_section.focus_line(row['_type'], row), rows=group.loc[[position]]) for position, row in group.iterrows()]
+        problems.append(_problem(device, MEASURES, SEVERITY[MEASURES], len(group), lines, group, on=group['Phase']))
+    return problems
+
+
 def _information(health) -> dict:
     """{device: lines} of its lane closures, timing plan changes and ped set-up issues."""
     if health.empty or 'Status' not in health:
@@ -704,6 +723,7 @@ def _collect(new_alerts: dict, held_back: dict, alarms: pd.DataFrame, info: pd.D
     if alarms is not None and not alarms.empty:
         problems += _alarm_problems(alarms.assign(DeviceId=alarms['DeviceId'].astype(str)), {problem['DeviceId'] for problem in conflicts})
     problems += _holding_problems(holding)
+    problems += _measure_problems({alert_type: _combined(new_alerts, held_back, alert_type) for alert_type in measure_section.alert_types()})
     return problems
 
 

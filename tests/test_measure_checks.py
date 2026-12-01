@@ -121,7 +121,7 @@ def delay_tables(report_day='2026-11-20', rise_hours=range(8, 14), usual=10.0, r
     return ad, aog_t, pr
 
 
-def test_a_sudden_rise_in_delay_alerts_and_tells_arrivals_on_green_when_they_fell_too():
+def test_a_sudden_rise_in_delay_alerts_and_tells_the_platoon_ratio_when_it_fell_too():
     ad, aog, pr = delay_tables(report_day='2026-12-07', pr_fall=True)
     coordinated = coordination('2026-11-20', 18)
     alerts = rises_of_the_day(ad, aog, '2026-12-07', platoon_ratio=pr, coordination=coordinated)
@@ -130,10 +130,10 @@ def test_a_sudden_rise_in_delay_alerts_and_tells_arrivals_on_green_when_they_fel
     assert row.Phase == 4 and row.Hours == list(range(8, 14))
     assert row.Text.startswith('Delay per vehicle on phase 4 rose to 25 s from 10 s in the same hours of the last 5 weekdays '
                                '(6 hours: 8:00-14:00).')
-    assert 'Arrivals on green fell too, from 60 % to 30 %' in row.Text
+    assert 'Platoon ratio fell too, from' in row.Text and 'Arrivals on green' not in row.Text
     # Platoon ratio is told only from coordinated hours, and never against days before atspm's change of 2026-11-16.
     free = coordination('2026-11-20', 18, pattern=254)
-    assert 'Arrivals on green' not in rises_of_the_day(ad, aog, '2026-12-07', platoon_ratio=pr, coordination=free).iloc[0].Text
+    assert 'Platoon ratio fell' not in rises_of_the_day(ad, aog, '2026-12-07', platoon_ratio=pr, coordination=free).iloc[0].Text
     ad, aog, pr = delay_tables(pr_fall=True)
     early = rises_of_the_day(ad, aog, '2026-11-20', platoon_ratio=pr, coordination=coordination('2026-11-01', 21))
     assert len(early) == 1 and 'Arrivals on green' not in early.iloc[0].Text
@@ -499,3 +499,85 @@ def test_one_big_day_in_a_noisy_phase_is_not_a_step():
     sf = pd.DataFrame({'TimeStamp': stamps, 'DeviceId': 'A', 'Phase': 5,
                        'Split_Failure': np.where(stamps.hour >= 5, np.round(share * 1000), 0), 'Cycles': 1000})
     assert mc.split_failure_change_alerts(sf, '2026-11-29', check_days=7).empty
+
+
+def test_every_measure_check_is_listed_with_its_title():
+    assert mc.MEASURE_ALERT_TYPES == [mc.DELAY_RISE, mc.DELAY_CHANGE, mc.SPLIT_FAIL_CHANGE, mc.SPLIT_FAIL_TREND,
+                                      mc.PLATOON_CHANGE, mc.PLATOON_TREND]
+    assert set(mc.SECTION_TITLES) == set(mc.MEASURE_ALERT_TYPES)
+
+
+def delay_step(step_day='2026-11-18', end='2026-11-27', start='2026-11-04', usual=8.0, after=30.0, hours=range(19, 24),
+               revert_day=None, vehicles=40):
+    """15-minute approach_delay and arrival_on_green of A phase 4: delay per vehicle `usual` (a little day to day spread),
+    `after` in `hours` from step_day (to revert_day)."""
+    stamps = pd.date_range(start, pd.Timestamp(end) + pd.Timedelta(hours=23, minutes=45), freq='15min')
+    day = (stamps.normalize() - stamps[0].normalize()).days
+    per = usual + 0.5 * ((day * 7) % 5 - 2)
+    stepped = ((stamps >= pd.Timestamp(step_day)) & (stamps < pd.Timestamp(revert_day or '2100-01-01'))
+               & stamps.hour.isin(list(hours)))
+    per = np.where(stepped, after + 0.5 * ((day * 3) % 5 - 2), per)
+    base = pd.DataFrame({'TimeStamp': stamps, 'DeviceId': 'A', 'Phase': 4})
+    return (base.assign(Delay_Seconds=per * vehicles, Queued_Delay_Seconds=0.0),
+            base.assign(Total_Actuations=vehicles, Percent_AOG=0.5))
+
+
+def test_a_lasting_rise_in_delay_is_told_with_its_hours_nine_days_later():
+    ad, aog = delay_step()
+    alerts = mc.delay_change_alerts(ad, aog, '2026-11-27')
+    assert len(alerts) == 1
+    row = alerts.iloc[0]
+    assert row.Date == pd.Timestamp('2026-11-27') and row.Hours == list(range(19, 24))
+    assert row.Text == ('Delay per vehicle on phase 4 has been 30 s from 19:00 to 24:00 since Wed 11/18, against 8 s in the '
+                        'week before, and it held for the week after.')
+    cut = lambda t, day: t[t['TimeStamp'] < pd.Timestamp(day) + pd.Timedelta(days=1)]
+    assert mc.delay_change_alerts(cut(ad, '2026-11-26'), cut(aog, '2026-11-26'), '2026-11-26').empty
+    # two periods: told once, the bigger rise, naming the other
+    ad, aog = delay_step(hours=list(range(15, 24)))
+    row = mc.delay_change_alerts(ad, aog, '2026-11-27').iloc[0]
+    assert row.Text.endswith('It rose in 15:00-19:00 too.') and row.Hours == list(range(15, 24))
+
+
+def test_a_delay_bump_that_goes_away_a_small_rise_and_a_faulted_advance_zone_are_not_told():
+    ad, aog = delay_step(revert_day='2026-11-22')
+    assert mc.delay_change_alerts(ad, aog, '2026-11-27').empty
+    ad, aog = delay_step(after=11.0)
+    assert mc.delay_change_alerts(ad, aog, '2026-11-27').empty
+    ad, aog = delay_step()
+    evenings = pd.DataFrame([finding(2, f'2026-11-{d} 18:00', f'2026-11-{d} 23:59') for d in range(18, 28)])
+    assert mc.delay_change_alerts(ad, aog, '2026-11-27', mi.fault_spans(evenings, DETECTORS)).empty
+    stop_bar = pd.DataFrame([finding(1, f'2026-11-{d} 18:00', f'2026-11-{d} 23:59') for d in range(18, 28)])
+    assert len(mc.delay_change_alerts(ad, aog, '2026-11-27', mi.fault_spans(stop_bar, DETECTORS))) == 1
+    assert mc.delay_change_alerts(None, aog, '2026-11-27').empty
+
+
+def platoon_step(step_day='2026-11-24', end='2026-12-03', start='2026-11-16', usual=1.3, after=0.8, arrivals=40):
+    """15-minute platoon_ratio of A phase 4 (green 450 s of each 900, so the ratio is twice the share on green)."""
+    stamps = pd.date_range(start, pd.Timestamp(end) + pd.Timedelta(hours=23, minutes=45), freq='15min')
+    day = (stamps.normalize() - stamps[0].normalize()).days
+    ratio = np.where(stamps >= pd.Timestamp(step_day), after, usual) + 0.03 * ((day * 7) % 5 - 2)
+    return pd.DataFrame({'TimeStamp': stamps, 'DeviceId': 'A', 'Phase': 4, 'Total_Actuations': arrivals,
+                         'Green_Actuations': ratio / 2 * arrivals, 'Green_Seconds': 450.0})
+
+
+def test_a_lasting_fall_in_platoon_ratio_is_told_from_coordinated_hours_only():
+    pr = platoon_step()
+    coordinated = coordination('2026-11-16', 18)
+    alerts = mc.platoon_change_alerts(pr, '2026-12-03', coordination=coordinated)
+    assert len(alerts) == 1
+    assert alerts.iloc[0].Text.startswith('Phase 4 platoon ratio has been 0.81 in coordinated hours since Tue 11/24, '
+                                          'against 1.31 in the week before')
+    # free or flash, no coordination table, or coordinated only an hour or two a day (08037): nothing
+    assert mc.platoon_change_alerts(pr, '2026-12-03').empty
+    assert mc.platoon_change_alerts(pr, '2026-12-03', coordination=coordination('2026-11-16', 18, pattern=254)).empty
+    two_hours = coordinated[coordinated['TimeStamp'].dt.hour.isin([7, 8])]
+    assert mc.platoon_change_alerts(pr, '2026-12-03', coordination=two_hours).empty
+    # a rise is not told
+    assert mc.platoon_change_alerts(platoon_step(usual=0.8, after=1.3), '2026-12-03', coordination=coordinated).empty
+
+
+def test_platoon_ratio_change_waits_for_a_week_before_from_11_16():
+    # a fall on 11-19 has only 3 days before it from 11-16: not judged, even with older data
+    pr = platoon_step(step_day='2026-11-19', start='2026-11-02', end='2026-11-28')
+    coordinated = coordination('2026-11-02', 27)
+    assert mc.platoon_change_alerts(pr, '2026-11-28', coordination=coordinated).empty

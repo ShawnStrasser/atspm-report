@@ -40,6 +40,8 @@ It does **not** fetch data, read or write files, send email, or schedule anythin
 | Coordination plans | `coordination_agg` (six weeks, with `Pattern`) + coordinates | A signal that, on one kind of day, runs another plan, runs free or changes plans at other hours than the coordinated signals around it (opt-in) |
 | Sudden rise in delay | `approach_delay` + `arrival_on_green` (+ `platoon_ratio`) | Delay per vehicle up 5 s and 50 % over the same hours of earlier days of the kind, 3 sd, 4+ hours (opt-in) |
 | Rising split failures / falling platoon ratio | `split_failures` / `platoon_ratio` | The max-out method on each phase's daily value; silent until 18 days exist (opt-in) |
+
+All the checks on delay per vehicle, split failures and platoon ratio (`measure_checks.MEASURE_ALERT_TYPES`) share one report section, **Performance Measure Changes**: one table with the signal, phase, measure, kind of change, value before and now, and what happened. Each check keeps its own alert type, history and suppression. In Signal Focus they are one area (severity 2), told one line per alert; they never bring a signal in alone, and they belong with a detector or button fault on the same phase. A Signal Focus signal leaves this table, as it leaves the others.
 | Coordination holding | `controller_events` (raw events) | Per cycle, whether a signal holds its own programmed plan: patterns out of step on 20%+ of their cycles (with the cause: a walk past its split, a preempt or TSP) and slow transitions after a plan change; one day is enough (opt-in, `signal_problems` only, see below) |
 | Timing Insights | `split_failures` + `terminations` (+ `pedestrian`, `coordination_agg`, `actuations`) | How each phase uses its green over the last six weekdays: premature gap-outs, maxing out despite low demand, max recall despite detection, needs more green, max capacity, downstream bottleneck (opt-in, see below) |
 
@@ -113,7 +115,7 @@ Score = the severity of each area, plus 1 for each area, plus 2 for each pair of
 | 5 | Conflicts |
 | 4 | Service lost on a detector's or button's phase (see below), a preempt fault (stuck on, long hold, chatter, missed vehicles, bus calls on a preempt input), an MMU or fault monitor flash |
 | 3 | Harm to other phases (a point more for each further phase, up to 2), phase skips at least once a day |
-| 2 | Max outs, a change in preempt calls, other alarms |
+| 2 | Max outs, performance measure changes (delay per vehicle, split failures, platoon ratio; never enough on their own, they belong with a detector or button fault on the same phase), a change in preempt calls, other alarms |
 | 1 | Detector and ped button faults with no measured effect, rare skips, missing data |
 | 5 x the square root of the share of samples | Clearance: how common it is, not that it happened. 1% of samples scores 0.5, 25% scores 2.5. Long clearances count half |
 
@@ -334,6 +336,8 @@ Pass a plain dict; every key has a default.
 | `delay_rise_check_enabled` | `False` | Sudden rise in delay per vehicle |
 | `split_failure_trend_enabled` / `platoon_ratio_trend_enabled` | `False` | Rising split failures, falling platoon ratio (coordinated hours only, from 2026-11-16) |
 | `split_failure_change_enabled` | `False` | Lasting rise in split failures: a step that held for a week (changepoint, needs `traffic-anomaly`), told 9 days after it |
+| `delay_change_enabled` | `False` | Lasting rise in delay per vehicle in a period of the day (changepoint), told 9 days after it |
+| `platoon_ratio_change_enabled` | `False` | Lasting fall in platoon ratio in coordinated hours, from 2026-11-16 (changepoint), told 9 days after it |
 | `ongoing_figures` / `ongoing_preempt_figures` / `ongoing_coordination_figures` | `None` | Charts per Ongoing Issues table, Ongoing preempt charts per section, Ongoing coordination groups (0: none; `None`: `figures_per_device`, `ongoing_figures`, `coordination_figures`) |
 | `timing_insights_enabled` / `timing_insights_rows` | `False` / `3` | The Timing Insights section and its rows (each with a chart) per table and report |
 | `flash_verification_enabled` | `True` | Flash alarms checked against the raw events: a flipping flash input is a review item, a flash urgent only while still on, Today for alarms |
