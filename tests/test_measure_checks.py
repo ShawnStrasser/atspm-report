@@ -122,14 +122,21 @@ def delay_tables(report_day='2026-11-20', rise_hours=range(8, 14), usual=10.0, r
 
 
 def test_a_sudden_rise_in_delay_alerts_and_tells_arrivals_on_green_when_they_fell_too():
-    ad, aog, pr = delay_tables(pr_fall=True)
-    alerts = rises_of_the_day(ad, aog, '2026-11-20', platoon_ratio=pr)
+    ad, aog, pr = delay_tables(report_day='2026-12-07', pr_fall=True)
+    coordinated = coordination('2026-11-20', 18)
+    alerts = rises_of_the_day(ad, aog, '2026-12-07', platoon_ratio=pr, coordination=coordinated)
     assert len(alerts) == 1
     row = alerts.iloc[0]
     assert row.Phase == 4 and row.Hours == list(range(8, 14))
     assert row.Text.startswith('Delay per vehicle on phase 4 rose to 25 s from 10 s in the same hours of the last 5 weekdays '
                                '(6 hours: 8:00-14:00).')
     assert 'Arrivals on green fell too, from 60 % to 30 %' in row.Text
+    # Platoon ratio is told only from coordinated hours, and never against days before atspm's change of 2026-11-16.
+    free = coordination('2026-11-20', 18, pattern=254)
+    assert 'Arrivals on green' not in rises_of_the_day(ad, aog, '2026-12-07', platoon_ratio=pr, coordination=free).iloc[0].Text
+    ad, aog, pr = delay_tables(pr_fall=True)
+    early = rises_of_the_day(ad, aog, '2026-11-20', platoon_ratio=pr, coordination=coordination('2026-11-01', 21))
+    assert len(early) == 1 and 'Arrivals on green' not in early.iloc[0].Text
 
 
 def test_no_supporting_words_when_arrivals_on_green_held():
@@ -237,6 +244,13 @@ def split_table(days=21, last=0.70, usual=0.10, cycles=100, wobble=0.01, night=0
     return pd.DataFrame(rows, columns=['TimeStamp', 'DeviceId', 'Phase', 'Split_Failure', 'Cycles'])
 
 
+def coordination(start='2026-11-20', days=21, pattern=1, cycle=100):
+    """coordination_agg of signal A: one plan and cycle length every 15 minutes."""
+    stamps = pd.date_range(start, periods=days * 96, freq='15min')
+    return pd.DataFrame({'TimeStamp': stamps, 'DeviceId': 'A', 'Pattern': pattern, 'CycleLength': cycle})
+
+
+COORDINATED = coordination()
 SPLIT_JUMP = {'jump': 0.20}   # the one-day rule, off by default since 11-30
 PLATOON_JUMP = {'jump': 0.4}
 
@@ -298,11 +312,11 @@ def test_falling_platoon_ratio_alerts():
     green = np.where(last, 0.25, 0.6 + wobble) * 40
     pr = pd.DataFrame({'TimeStamp': stamps, 'DeviceId': 'A', 'Phase': 4, 'Total_Actuations': 40,
                        'Green_Actuations': green, 'Green_Seconds': 450.0})
-    alerts = mc.trend_alerts(mc.PLATOON_TREND, pr, '2026-12-10', thresholds=PLATOON_JUMP)
+    alerts = mc.trend_alerts(mc.PLATOON_TREND, pr, '2026-12-10', thresholds=PLATOON_JUMP, coordination=COORDINATED)
     assert len(alerts) == 1 and alerts.iloc[0].Text.startswith('Phase 4 platoon ratio fell to 0.50')
-    assert mc.trend_alerts(mc.PLATOON_TREND, pr[pr['TimeStamp'] >= '2026-11-25'], '2026-12-10', thresholds=PLATOON_JUMP).empty
+    assert mc.trend_alerts(mc.PLATOON_TREND, pr[pr['TimeStamp'] >= '2026-11-25'], '2026-12-10', thresholds=PLATOON_JUMP, coordination=COORDINATED).empty
     # By default a one-day fall is not told.
-    assert mc.trend_alerts(mc.PLATOON_TREND, pr, '2026-12-10').empty
+    assert mc.trend_alerts(mc.PLATOON_TREND, pr, '2026-12-10', coordination=COORDINATED).empty
 
 
 def test_the_max_out_method_is_unchanged_for_max_outs():
@@ -319,13 +333,13 @@ def test_falling_platoon_ratio_leaves_out_faulting_advance_zones_and_needs_the_r
     pr = pd.DataFrame({'TimeStamp': stamps, 'DeviceId': 'A', 'Phase': 4, 'Total_Actuations': 40,
                        'Green_Actuations': green, 'Green_Seconds': 450.0})
     advance = mi.fault_spans(pd.DataFrame([finding(2, '2026-12-10 12:00', '2026-12-10 12:30')]), DETECTORS)
-    assert mc.trend_alerts(mc.PLATOON_TREND, pr, '2026-12-10', advance, thresholds=PLATOON_JUMP).empty
+    assert mc.trend_alerts(mc.PLATOON_TREND, pr, '2026-12-10', advance, thresholds=PLATOON_JUMP, coordination=COORDINATED).empty
     stop_bar = mi.fault_spans(pd.DataFrame([finding(1, '2026-12-10 12:00', '2026-12-10 12:30')]), DETECTORS)
-    assert len(mc.trend_alerts(mc.PLATOON_TREND, pr, '2026-12-10', stop_bar, thresholds=PLATOON_JUMP)) == 1
+    assert len(mc.trend_alerts(mc.PLATOON_TREND, pr, '2026-12-10', stop_bar, thresholds=PLATOON_JUMP, coordination=COORDINATED)) == 1
     # A report day after the fall: no alert dated an earlier day, unless that day is judged too.
-    assert mc.trend_alerts(mc.PLATOON_TREND, pr, '2026-12-11', thresholds=PLATOON_JUMP).empty
+    assert mc.trend_alerts(mc.PLATOON_TREND, pr, '2026-12-11', thresholds=PLATOON_JUMP, coordination=COORDINATED).empty
     assert mc.trend_alerts(mc.PLATOON_TREND, pr, '2026-12-11', check_days=2,
-                           thresholds=PLATOON_JUMP).iloc[0].Text.startswith('On Thu 12/10: Phase 4')
+                           thresholds=PLATOON_JUMP, coordination=COORDINATED).iloc[0].Text.startswith('On Thu 12/10: Phase 4')
 
 
 def test_delay_rise_numbers_are_sums_divided_once():
@@ -385,3 +399,103 @@ def test_a_monday_confirms_the_friday_before():
     ad.loc[monday, 'Delay_Seconds'] = 25.0 * 20
     alerts = mc.delay_rise_alerts(ad, aog, '2026-11-23', platoon_ratio=pr)
     assert len(alerts) == 1 and 'on Fri 11/20, and was still 25 s in those hours on Mon 11/23.' in alerts.iloc[0].Text
+
+
+def platoon_fall(start='2026-11-20', days=21, fall='2026-12-10'):
+    stamps = pd.date_range(start, periods=days * 96, freq='15min')
+    green = np.where(stamps >= pd.Timestamp(fall), 0.25, 0.6 + 0.02 * ((stamps.day * 7) % 5 - 2)) * 40
+    return pd.DataFrame({'TimeStamp': stamps, 'DeviceId': 'A', 'Phase': 4, 'Total_Actuations': 40,
+                         'Green_Actuations': green, 'Green_Seconds': 450.0})
+
+
+def test_platoon_ratio_is_judged_in_coordinated_hours_only():
+    pr = platoon_fall()
+    assert len(mc.trend_alerts(mc.PLATOON_TREND, pr, '2026-12-10', thresholds=PLATOON_JUMP, coordination=COORDINATED)) == 1
+    # without coordination, free (254 or cycle length 0) or flash (255): nothing is judged
+    assert mc.trend_alerts(mc.PLATOON_TREND, pr, '2026-12-10', thresholds=PLATOON_JUMP).empty
+    for free in (coordination(pattern=254), coordination(cycle=0), coordination(pattern=255)):
+        assert mc.trend_alerts(mc.PLATOON_TREND, pr, '2026-12-10', thresholds=PLATOON_JUMP, coordination=free).empty
+    # the fall day free: the day has no coordinated hours, so no alert
+    mixed = COORDINATED.assign(Pattern=np.where(COORDINATED['TimeStamp'] >= pd.Timestamp('2026-12-10'), 254, 1))
+    assert mc.trend_alerts(mc.PLATOON_TREND, pr, '2026-12-10', thresholds=PLATOON_JUMP, coordination=mixed).empty
+
+
+def test_platoon_ratio_before_atspms_change_on_11_16_is_not_used():
+    # a history from 11-01: only 11-16 on counts, too few earlier weekdays to judge 11-20
+    pr = platoon_fall(start='2026-11-01', days=20, fall='2026-11-20')
+    coordinated = coordination(start='2026-11-01', days=20)
+    assert mc.trend_alerts(mc.PLATOON_TREND, pr, '2026-11-20', thresholds=PLATOON_JUMP, coordination=coordinated).empty
+    later = pd.Timedelta(days=19)
+    assert len(mc.trend_alerts(mc.PLATOON_TREND, pr.assign(TimeStamp=pr['TimeStamp'] + later), '2026-12-09',
+                               thresholds=PLATOON_JUMP,
+                               coordination=coordinated.assign(TimeStamp=coordinated['TimeStamp'] + later))) == 1
+
+
+def split_step(step_day='2026-11-18', end='2026-11-27', start='2026-11-04', usual=0.10, after=0.30, revert_day=None):
+    """split_failures of A phase 4: usual of cycles failing (a little day to day spread), after from step_day (to
+    revert_day) from 6 h."""
+    stamps = pd.date_range(start, pd.Timestamp(end) + pd.Timedelta(hours=23, minutes=45), freq='15min')
+    day = (stamps.normalize() - stamps[0].normalize()).days
+    share = usual + 0.01 * ((day * 7) % 5 - 2)
+    stepped = ((stamps >= pd.Timestamp(step_day)) & (stamps < pd.Timestamp(revert_day or '2100-01-01'))
+               & (stamps.hour >= 6))   # not at night: a zone failing overnight is left out
+    share = np.where(stepped, after + 0.01 * ((day * 3) % 5 - 2), share)
+    return pd.DataFrame({'TimeStamp': stamps, 'DeviceId': 'A', 'Phase': 4, 'Split_Failure': np.round(share * 100),
+                         'Cycles': 100})
+
+
+def test_a_lasting_step_in_split_failures_is_told_nine_days_later():
+    sf = split_step()
+    alerts = mc.split_failure_change_alerts(sf, '2026-11-27')
+    assert len(alerts) == 1
+    row = alerts.iloc[0]
+    assert row.Date == pd.Timestamp('2026-11-27') and round(row.Value, 2) == 0.25 and round(row.Usual, 2) == 0.10
+    assert row.Text == ('Phase 4 has left a queue on 25 % of cycles since Wed 11/18, against 10 % in the week before, '
+                        'and it held for the week after.')
+    # told once: not a day earlier or later
+    assert mc.split_failure_change_alerts(sf[sf['TimeStamp'] < '2026-11-27'], '2026-11-26').empty
+    assert mc.split_failure_change_alerts(split_step(end='2026-11-28'), '2026-11-28').empty
+    # a run that judges several days names the day
+    assert mc.split_failure_change_alerts(split_step(end='2026-11-28'), '2026-11-28', check_days=2).iloc[0].Text.startswith(
+        'On Fri 11/27: Phase 4')
+
+
+def test_one_bad_day_a_bump_that_goes_away_and_a_small_step_are_not_told():
+    one_day = split_step(revert_day='2026-11-19')
+    assert mc.split_failure_change_alerts(one_day, '2026-11-27').empty
+    for step in ('2026-11-16', '2026-11-17', '2026-11-18', '2026-11-19'):
+        bump = split_step(step_day=step, revert_day=pd.Timestamp(step) + pd.Timedelta(days=4))
+        for day in pd.date_range('2026-11-25', '2026-11-28'):
+            assert mc.split_failure_change_alerts(bump[bump['TimeStamp'] < day + pd.Timedelta(days=1)], day).empty
+    assert mc.split_failure_change_alerts(split_step(after=0.17), '2026-11-27').empty
+
+
+def test_split_failure_change_leaves_out_faulted_hours_and_keeps_the_rest():
+    sf = split_step()
+    # a stop-bar fault each afternoon after the step: those hours go, the rest still show the step
+    afternoons = pd.DataFrame([finding(1, f'2026-11-{d} 12:00', f'2026-11-{d} 16:00') for d in range(18, 28)])
+    assert len(mc.split_failure_change_alerts(sf, '2026-11-27', mi.fault_spans(afternoons, DETECTORS))) == 1
+    # faulted most of each day after the step: those days do not count, too few are left to judge
+    whole = pd.DataFrame([finding(1, f'2026-11-{d} 01:00', f'2026-11-{d} 23:00') for d in range(18, 28)])
+    assert mc.split_failure_change_alerts(sf, '2026-11-27', mi.fault_spans(whole, DETECTORS)).empty
+    # an advance zone's fault does not touch split failures
+    advance = pd.DataFrame([finding(2, f'2026-11-{d} 01:00', f'2026-11-{d} 23:00') for d in range(18, 28)])
+    assert len(mc.split_failure_change_alerts(sf, '2026-11-27', mi.fault_spans(advance, DETECTORS))) == 1
+
+
+def test_split_failure_change_without_its_table_is_empty():
+    assert mc.split_failure_change_alerts(None, '2026-11-27').empty
+    assert mc.split_failure_change_alerts(split_step(), None).empty
+
+
+def test_one_big_day_in_a_noisy_phase_is_not_a_step():
+    # a phase's daily split failures in % as the check saw them (04007 phase 5, 11-09 to 11-29, the other days left
+    # out for faults): one 54 % day lifts the week after's average 10 points over the week before's, not its middle day
+    shares = {9: 20.1, 10: 14.1, 12: 0.8, 16: 9.4, 17: 1.3, 18: 3.4, 19: 0.5, 20: 0.4, 21: 54.3, 23: 1.6, 24: 8.3, 25: 1.1,
+              28: 3.0, 29: 24.2}
+    stamps = pd.date_range('2026-11-09', '2026-11-29 23:45', freq='15min')
+    stamps = stamps[stamps.day.isin(list(shares))]
+    share = stamps.day.map(shares).to_numpy(float) / 100 * 24 / 19     # from 5 h, so the day's share is as above
+    sf = pd.DataFrame({'TimeStamp': stamps, 'DeviceId': 'A', 'Phase': 5,
+                       'Split_Failure': np.where(stamps.hour >= 5, np.round(share * 1000), 0), 'Cycles': 1000})
+    assert mc.split_failure_change_alerts(sf, '2026-11-29', check_days=7).empty

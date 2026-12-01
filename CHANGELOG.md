@@ -6,9 +6,13 @@
 
 - **Everything a report found** is now in `generate()`'s result, not only what the PDF printed: `held_back_alerts` (each alert type's repeats held back by suppression, with `OngoingSince`), `coordination_alerts_all` (before the per-region listing), `insight_waiting` (every new Timing Insight), `problem_information` (lane closures, timing plan changes, set-up issues) and `email_listing` (which signals and groups each emailed report printed), so a caller can export every issue, not just the emailed ones.
 
+- **Lasting rise in split failures** (`split_failure_change_enabled`, off by default; `measure_checks.split_failure_change_alerts`, alert type `split_failure_change`): a phase whose share of failed cycles stepped up 10 points or more and held for the week after, found with `traffic_anomaly.changepoint` (a week before against a week after) on one value per phase and day, hours a stop-bar zone faulted left out; told 9 days after the change. New dependency `traffic-anomaly>=3.0.0`.
+
 ### Changed
 
+- **Falling platoon ratio only in coordinated hours** (cycle length over 0, plan not 254 or 255, from `coordination_agg`; `trend_alerts(coordination=)`) and only from 2026-11-16, when atspm's platoon ratio changed (`measure_checks.PLATOON_FROM`); without coordination it judges nothing. The delay rise alert's "arrivals on green fell too" sentence follows the same rule.
 - **Held-back measure checks need a lasting change** (all three still off by default). Sudden rise in delay: a rise is told only when the next day of the same kind still has it in the same hours (`measure_checks.STEP_CONFIRM_NEXT_DAY`, `delay_rise_alerts(confirm=)`; the alert names both days). Rising split failures and falling platoon ratio: no one-day rule by default (`jump` None), and every recent day must carry at least half the rise, so one big day no longer lifts the recent average into an alert.
+- **Delay per vehicle on the Signal Focus chart too**: where the detector triage tells a harmed phase by delay per vehicle, its Signal Focus line says so and the overview charts that phase's delay per vehicle with its usual range ("Delay per Vehicle (phase 2)"), leaving out hours whose advance zones had a fault; phases told by wait stay on the wait panel.
 
 ## 2.1.0 (2026-11-20)
 

@@ -332,7 +332,8 @@ Pass a plain dict; every key has a default.
 | `coordination_position_check_enabled` | `False` | Plan check: also judge a signal that sits between two signals of a group while running none of its plans |
 | `coordination_figures` | `5` | Coordination groups shown per report in a run (new and ongoing each), each with its map and charts; the rest come up on later runs and are not held back until then |
 | `delay_rise_check_enabled` | `False` | Sudden rise in delay per vehicle |
-| `split_failure_trend_enabled` / `platoon_ratio_trend_enabled` | `False` | Rising split failures, falling platoon ratio |
+| `split_failure_trend_enabled` / `platoon_ratio_trend_enabled` | `False` | Rising split failures, falling platoon ratio (coordinated hours only, from 2026-11-16) |
+| `split_failure_change_enabled` | `False` | Lasting rise in split failures: a step that held for a week (changepoint, needs `traffic-anomaly`), told 9 days after it |
 | `ongoing_figures` / `ongoing_preempt_figures` / `ongoing_coordination_figures` | `None` | Charts per Ongoing Issues table, Ongoing preempt charts per section, Ongoing coordination groups (0: none; `None`: `figures_per_device`, `ongoing_figures`, `coordination_figures`) |
 | `timing_insights_enabled` / `timing_insights_rows` | `False` / `3` | The Timing Insights section and its rows (each with a chart) per table and report |
 | `flash_verification_enabled` | `True` | Flash alarms checked against the raw events: a flipping flash input is a review item, a flash urgent only while still on, Today for alarms |

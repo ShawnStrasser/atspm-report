@@ -4,7 +4,7 @@ import numpy as np
 import pandas as pd
 
 from atspm_report.focus_overview import (
-    GREEN, HELD, MAX_OUT, NO_WAIT, OTHER, SILENT, STATE_COLOR, WAIT, WHOLE, create_focus_overview, fault_rows, hourly_cycles,
+    DELAY, GREEN, HELD, MAX_OUT, NO_WAIT, OTHER, SILENT, STATE_COLOR, WAIT, WHOLE, create_focus_overview, fault_rows, hourly_cycles,
     measure, no_data_hours, normal_range, phase_words, smooth, walk_share,
 )
 from atspm_report.generator import _no_calls_note
@@ -83,6 +83,19 @@ def test_measures_by_hour():
     assert measure(GREEN, term, {2}).tolist() == [10.0, 10.0]
     waits = pd.DataFrame({'TimeStamp': [at('08:00'), at('08:15'), at('08:00')], 'Phase': [2, 2, 3], 'AvgPhaseWait': [10.0, 20.0, 90.0]})
     assert measure(WAIT, waits, {2}).tolist() == [15.0]
+    # Delay per vehicle: the phases' seconds of delay over their arrivals, never an average of the phases or bins.
+    delay = pd.DataFrame({'hr': [at('08:00'), at('08:00'), at('09:00'), at('09:00')], 'Phase': [2, 4, 2, 6],
+                          'dsum': [300.0, 1000.0, 0.0, 50.0], 'veh': [30.0, 10.0, 0.0, 5.0]})
+    found = measure(DELAY, delay, {2, 4})
+    assert found[at('08:00')] == 32.5 and np.isnan(found[at('09:00')])
+
+
+def test_a_delay_panel_reads_in_seconds():
+    series = pd.Series(12.0, index=pd.date_range(DAY - pd.Timedelta(days=7), END, freq='h', inclusive='left'))
+    panels = [{'kind': DELAY, 'title': 'Delay per Vehicle (phase 4)', 'series': series, 'band': normal_range(series, DAY, END), 'phases': [4]}]
+    ax = create_focus_overview('Alpha', (DAY, END), panels=panels).axes[0]
+    assert ax.get_title(loc='left') == 'Delay per Vehicle (phase 4)'
+    assert all(label.get_text().endswith(' s') for label in ax.get_yticklabels() if label.get_text())
 
 
 def test_cycles_come_from_the_phase_served_most():

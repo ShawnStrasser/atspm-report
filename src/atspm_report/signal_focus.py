@@ -107,8 +107,10 @@ ALL_DOWN_MINUTES = 30
 # What backs a line: a chart of this kind, or None for no chart.
 CHART_DETECTOR, CHART_MAX_OUT, CHART_WAIT, CHART_GREEN, CHART_SKIPS, CHART_PREEMPT, CHART_PED, CHART_MISSING = (
     'detector', 'max out', 'wait', 'green', 'skips', 'preempt', 'ped', 'missing')
+# Delay per vehicle, in place of the phase wait of the phases whose harm the triage told by it.
+CHART_DELAY = 'delay'
 # A measured rise its chart shows, in words without the numbers the chart gives.
-RISE_WORDS = {CHART_WAIT: 'Phase wait rose on {}', CHART_MAX_OUT: 'Max-outs rose on {}'}
+RISE_WORDS = {CHART_WAIT: 'Phase wait rose on {}', CHART_DELAY: 'Delay per vehicle rose on {}', CHART_MAX_OUT: 'Max-outs rose on {}'}
 
 PROBLEM_COLUMNS = ['DeviceId', 'Category', 'Points', 'Links', 'Items', 'Lines', 'Harm', 'Phases', 'New', 'LastDay', 'OnPhases',
                    'ServiceLost']

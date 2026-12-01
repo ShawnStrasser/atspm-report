@@ -4,7 +4,8 @@ Top to bottom, only the parts a signal's table names:
 - Faults: one row per group of detectors or ped buttons with the same fault times (when every detector was down at once, one
   row for them all), stuck on in dark red, sending nothing in light red, any other fault in orange (a fault with no time of its
   own too, across its whole row).
-- Percent max out (up to 100%), average phase wait and greens of the phases the table names, hour by hour as a line through the middle
+- Percent max out (up to 100%), average phase wait (delay per vehicle instead for the phases whose harm was told by it) and
+  greens of the phases the table names, hour by hour as a line through the middle
   of each hour, over their normal range, smoothed. A long stretch with no wait measured while the signal sent data (no calls
   logged, as when every detector is down) says so.
 - Skips and preempt calls, as ticks; a row with none in these days says so, with the last one before them when known.
@@ -67,8 +68,8 @@ SMOOTH_HOURS = 3
 # A panel names a stretch of this many hours or more inside the data with nothing measured (its 'blank' text).
 MIN_BLANK_HOURS = 3
 
-MAX_OUT, WAIT, GREEN = 'max out', 'wait', 'green'
-PANEL_TITLES = {MAX_OUT: 'Percent Max Out', WAIT: 'Average Phase Wait', GREEN: 'Greens per Hour'}
+MAX_OUT, WAIT, GREEN, DELAY = 'max out', 'wait', 'green', 'delay'
+PANEL_TITLES = {MAX_OUT: 'Percent Max Out', WAIT: 'Average Phase Wait', GREEN: 'Greens per Hour', DELAY: 'Delay per Vehicle'}
 # What a wait panel says over a stretch with no wait: wait runs from a call to its green.
 NO_WAIT = 'no wait measured: no calls logged'
 
@@ -126,11 +127,16 @@ def walk_share(walks: pd.DataFrame, cycles: pd.DataFrame, start, end) -> dict:
 
 def measure(kind: str, data: pd.DataFrame, phases) -> pd.Series:
     """One signal's hourly measure over the given phases: kind MAX_OUT (share of greens that ran to max) or GREEN (greens) from
-    hourly_terminations, WAIT (average wait, s) from waits per 15 minutes (TimeStamp, Phase, AvgPhaseWait)."""
+    hourly_terminations, WAIT (average wait, s) from waits per 15 minutes (TimeStamp, Phase, AvgPhaseWait), DELAY (delay per
+    vehicle, s: the seconds of delay over the arrivals of all the phases together) from measure_inputs.hourly_delay (TimeStamp
+    or hr, Phase, dsum, veh)."""
     if data is None or data.empty:
         return pd.Series(dtype=float)
     rows = data[data['Phase'].isin(list(phases))] if phases else data
-    hour = pd.to_datetime(rows['TimeStamp']).dt.floor('h')
+    hour = pd.to_datetime(rows['TimeStamp'] if 'TimeStamp' in rows else rows['hr']).dt.floor('h')
+    if kind == DELAY:
+        sums = rows.groupby(hour)[['dsum', 'veh']].sum()
+        return sums['dsum'] / sums['veh'].where(sums['veh'] > 0)
     if kind == WAIT:
         return rows.groupby(hour)['AvgPhaseWait'].mean()
     sums = rows.groupby(hour)[['MaxOut', 'Total']].sum()
@@ -573,7 +579,7 @@ def create_focus_overview(name: str, window, faults: list = None, panels: list =
                 ax.yaxis.set_major_formatter(mtick.PercentFormatter(1.0, decimals=0))
             else:
                 ax.yaxis.set_major_locator(mtick.MaxNLocator(nbins=3, min_n_ticks=2))
-                if item['kind'] == WAIT:
+                if item['kind'] in (WAIT, DELAY):
                     ax.yaxis.set_major_formatter(FuncFormatter(lambda value, _: f"{value:.0f} s"))
             ax.tick_params(axis='y', labelsize=8.5)
             ax.grid(True, axis='y', color=GRID, linewidth=0.6)

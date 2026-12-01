@@ -45,10 +45,24 @@ The review of 11-24 to 11-29 (2026-11-30, the first days with enough history) dr
 recent day to carry half the rise: 3 of 5 split failure alerts were one Saturday in Thanksgiving week (2 % of cycles, 26 to 28 %
 on 11-28, 0 to 5 % on 11-29; a big enough single day also lifted the recent average), and all 62 platoon ratio alerts
 fell in Thanksgiving week; the lasting split failure rise (17 % to 31 % of cycles from 11-18) still alerts.
+Platoon ratio, from the review of 2026-11-30: judged only in coordinated hours (coordination_agg: cycle length over 0,
+plan not 254 free or 255 flash; ODOT's free plans 21 to 23 run cycle length 0) and only from PLATOON_FROM (2026-11-16),
+when atspm's platoon ratio and arrivals on green changed at 79 signals at once.
 Left out: hours with a known fault on the zones the measure comes from (measure_inputs), and then the whole phase-day,
 since a day with hours missing is not comparable with full days; days with too few cycles or arrivals; and a phase's
 split failures for the whole day when its zones fail overnight (TREND_NIGHT_SPLIT_FAIL_SHARE of cycles from 0 to 5 h:
 a zone held on fails every cycle).
+
+Lasting rise in split failures (split_failure_change_alerts, its own switch). One value per phase and day (failed cycles
+over cycles, hours a stop-bar zone faulted left out, the rest kept) and traffic_anomaly's changepoint: a week before a
+day against the week after (CHANGE_WINDOW_DAYS), standard variance, score over CHANGE_SCORE_THRESHOLD, and the first
+and last CHANGE_HOLD_DAYS of the week after nearer the new level than the old, so a one-day spike or a few bad days that
+go away are not told; told when the week after averages CHANGE_MIN_RISE over the week before and its middle day is
+CHANGE_MIN_RISE over the week before's middle day (one big day in a noisy phase is not a step). A change is told
+_change_lag_days() (9) after it, once it can no longer move. Study of 2026-11-30 (ODOT 11-09 to 11-29, changes
+judgeable 11-16 to 11-22), replayed for the runs of 11-23 to 11-29: 4 alerts, all steps on 11-18 that held, both the
+review's real ones (03072 and 04012) among them; the middle-day rule dropped a fifth (one 54 % day in a noisy phase).
+Robust variance put steps a day early. About 1 second a run for all signals.
 """
 
 from __future__ import annotations
@@ -65,8 +79,9 @@ from .statistical_analysis import PLATOON_FALL_COLUMN, SPLIT_FAIL_COLUMN
 DELAY_RISE = 'delay_rise'
 SPLIT_FAIL_TREND = 'split_failure_trend'
 PLATOON_TREND = 'platoon_ratio_trend'
+SPLIT_FAIL_CHANGE = 'split_failure_change'
 SECTION_TITLES = {DELAY_RISE: 'Sudden Rise in Delay', SPLIT_FAIL_TREND: 'Rising Split Failures',
-                  PLATOON_TREND: 'Falling Platoon Ratio'}
+                  PLATOON_TREND: 'Falling Platoon Ratio', SPLIT_FAIL_CHANGE: 'Lasting Rise in Split Failures'}
 ID_COLUMNS = ['DeviceId', 'Phase']
 
 # ---- Sudden rise in delay per vehicle: the study's proposal (2026-11-16, ODOT data 11-09 to 11-15) ------------------------
@@ -94,6 +109,19 @@ TREND_MIN_BASELINE_DAYS = {WEEKDAY: 8, WEEKEND: 3}
 TREND_HISTORY_DAYS = 21
 TREND_NIGHT_SPLIT_FAIL_SHARE = 0.3
 TREND_NIGHT_MIN_CYCLES = 20
+# platoon ratio only in coordinated hours (cycle length over 0, plan not 254 free or 255 flash), and only from the day
+# atspm's platoon ratio (and arrivals on green) changed: values before it are not comparable with those after
+PLATOON_FROM = pd.Timestamp('2026-11-16')
+FREE_PATTERNS = (254, 255)
+
+# ---- Lasting rise in split failures: changepoints (study of 2026-11-30, ODOT data 11-09 to 11-29) ---------------------
+CHANGE_WINDOW_DAYS = 14             # a week before the change against the week after
+CHANGE_SCORE_THRESHOLD = 15.0
+CHANGE_MIN_SEPARATION_DAYS = 3
+CHANGE_MIN_DAYS = 5                 # days with a value on each side
+CHANGE_HOLD_DAYS = 2                # the first 2 and the last 2 days of the week after both nearer the new level
+CHANGE_MIN_RISE = 0.10              # of cycles, week after against week before
+CHANGE_MIN_CYCLES = 30
 
 ALERT_COLUMNS = ['DeviceId', 'Date', 'Phase', 'Text', 'Hours', 'Value', 'Usual']
 
@@ -242,12 +270,21 @@ def _delay_rise_day(approach_delay, arrival_on_green, day, faults, platoon_ratio
     if hours.empty:
         return _empty()
     platoon = mi.hourly_platoon(platoon_ratio, judged[0], end, devices, judged)
+    green = platoon          # each hour's green seconds, from every hour
+    # Platoon ratio and arrivals on green are told only from coordinated hours, and only when every day compared is from
+    # PLATOON_FROM on (atspm changed how they are worked out that day).
+    if judged[0] < PLATOON_FROM:
+        platoon = platoon.iloc[0:0]
+    elif not platoon.empty:
+        coordinated = _coordinated_hours(coordination, judged[0], end, devices)
+        platoon = platoon.merge(coordinated.assign(hr=coordinated['hr'].astype(platoon['hr'].dtype)), on=['DeviceId', 'hr'])
     plans = _hourly_plans(coordination, judged[0], end, devices, judged)
     faults = faults if faults is not None else mi.fault_spans()
     con = mi.connect()
     try:
         con.register('h_in', hours)
         con.register('p_in', platoon)
+        con.register('g_in', green)
         con.register('plan_in', plans)
         con.register('days_in', days)
         con.register('faults', faults)
@@ -264,7 +301,7 @@ def _delay_rise_day(approach_delay, arrival_on_green, day, faults, platoon_ratio
             ), x AS (
                 SELECT h.*, p.pr, p.p_arr, p.p_gre, p.p_gs, p.p_bins, g.gs AS green, pl.pat, d.test
                 FROM h JOIN days_in d USING (day) LEFT JOIN p USING (DeviceId, Phase, hr)
-                LEFT JOIN p_in g USING (DeviceId, Phase, hr) LEFT JOIN plan_in pl USING (DeviceId, hr)
+                LEFT JOIN g_in g USING (DeviceId, Phase, hr) LEFT JOIN plan_in pl USING (DeviceId, hr)
             ), b AS (
                 SELECT t.DeviceId, t.Phase, t.hh, any_value(t.dpv) AS dpv, any_value(t.aog) AS aog, any_value(t.pr) AS pr,
                        avg(o.dpv) AS dm, stddev_samp(o.dpv) AS ds, count(o.dpv) AS nb, avg(o.aog) AS am,
@@ -367,16 +404,37 @@ def _daily_split_failures(split_failures, start, end, faults, devices) -> pd.Dat
         con.close()
 
 
-def _daily_platoon(platoon_ratio, start, end, faults, devices) -> pd.DataFrame:
-    hours = mi.hourly_platoon(platoon_ratio, start, end, devices)
+def _coordinated_hours(coordination, start, end, devices) -> pd.DataFrame:
+    """The hours each signal ran coordinated (DeviceId, hr): its usual cycle length in the hour over 0 and its plan not
+    FREE_PATTERNS. Empty without coordination_agg's Pattern and CycleLength."""
+    empty = pd.DataFrame({'DeviceId': pd.Series(dtype=str), 'hr': pd.Series(dtype='datetime64[us]')})
+    if not mi.present(coordination) or not {'Pattern', 'CycleLength'} <= set(table_columns(coordination)):
+        return empty
+    hours = mi._rollup(coordination, f"CAST(DeviceId AS VARCHAR) AS DeviceId, {mi.HOUR} AS hr, mode(Pattern) AS pat, "
+                       "mode(CycleLength) AS cyc", '1, 2', start, end, devices)
     if hours.empty:
+        return empty
+    hours = hours[(pd.to_numeric(hours['cyc']).fillna(0) > 0) & ~pd.to_numeric(hours['pat']).isin(FREE_PATTERNS)]
+    return hours[['DeviceId', 'hr']].assign(hr=pd.to_datetime(hours['hr']).astype('datetime64[us]'))
+
+
+def _daily_platoon(platoon_ratio, start, end, faults, devices, coordination=None) -> pd.DataFrame:
+    """Each phase's daily platoon ratio from its coordinated hours only (none without coordination), from PLATOON_FROM."""
+    start = max(pd.Timestamp(start), PLATOON_FROM)
+    if start >= pd.Timestamp(end):
+        return pd.DataFrame()
+    hours = mi.hourly_platoon(platoon_ratio, start, end, devices)
+    coordinated = _coordinated_hours(coordination, start, end, devices)
+    if hours.empty or coordinated.empty:
         return pd.DataFrame()
     con = mi.connect()
     try:
-        con.register('h', hours)
+        con.register('h_all', hours.assign(hr=pd.to_datetime(hours['hr']).astype('datetime64[us]')))
+        con.register('k', coordinated)
         con.register('faults', faults if faults is not None else mi.fault_spans())
         return con.execute(f"""
-            WITH x AS (SELECT h.*, CAST(h.hr AS DATE) AS Date, {mi.masked_sql('h', mi.ADVANCE)} AS bad FROM h)
+            WITH h AS (SELECT h_all.* FROM h_all SEMI JOIN k USING (DeviceId, hr)),
+            x AS (SELECT h.*, CAST(h.hr AS DATE) AS Date, {mi.masked_sql('h', mi.ADVANCE)} AS bad FROM h)
             SELECT DeviceId, Phase, Date,
                    -(sum(gre) / sum(arr) / (sum(gs) / (sum(bins) * {mi.BIN_SECONDS}.0))) AS "{PLATOON_FALL_COLUMN}",
                    sum(arr) AS Volume
@@ -392,11 +450,13 @@ def _trend_kind(day) -> str:
 
 def trend_alerts(kind: str, table, report_day, faults: Optional[pd.DataFrame] = None, thresholds: Optional[dict] = None,
                  history_days: int = TREND_HISTORY_DAYS, recency_days: int = 0, devices: Optional[list] = None,
-                 check_days: int = 1) -> pd.DataFrame:
+                 check_days: int = 1, coordination=None) -> pd.DataFrame:
     """Phases whose split failures rose (kind SPLIT_FAIL_TREND, table split_failures) or whose platoon ratio fell (kind
     PLATOON_TREND, table platoon_ratio) on one of the judged days (check_days, or recency_days + 1, ending on report_day),
     on their latest such day: ALERT_COLUMNS, Value the day's value (one day) or the recent days' average (several days),
-    Usual the earlier days' average. Quietly empty without the table or until a phase has enough earlier days of the kind."""
+    Usual the earlier days' average. Quietly empty without the table or until a phase has enough earlier days of the kind.
+    coordination: coordination_agg (Pattern, CycleLength); the platoon ratio is judged in coordinated hours only, from
+    PLATOON_FROM, and not at all without it."""
     if report_day is None or not mi.present(table):
         return _empty()
     report = pd.Timestamp(report_day).normalize()
@@ -407,7 +467,8 @@ def trend_alerts(kind: str, table, report_day, faults: Optional[pd.DataFrame] = 
     start, end = judged[0] - pd.Timedelta(days=history_days - 1), report + pd.Timedelta(days=1)
     split = kind == SPLIT_FAIL_TREND
     limits = {**(SPLIT_FAIL_TREND_DEFAULTS if split else PLATOON_TREND_DEFAULTS), **(thresholds or {})}
-    daily = (_daily_split_failures if split else _daily_platoon)(table, start, end, faults, devices)
+    daily = (_daily_split_failures(table, start, end, faults, devices) if split
+             else _daily_platoon(table, start, end, faults, devices, coordination))
     if daily.empty:
         return _empty()
     column = SPLIT_FAIL_COLUMN if split else PLATOON_FALL_COLUMN
@@ -483,6 +544,85 @@ def trend_alerts(kind: str, table, report_day, faults: Optional[pd.DataFrame] = 
                         'Phase': hits['Phase'].astype(int).values, 'Text': texts, 'Hours': [[] for _ in texts],
                         'Value': values, 'Usual': (sign * hits['bm']).values})
     return _latest_per_phase([out[ALERT_COLUMNS]], report)
+
+
+# ======================================================================================================================
+# Lasting rise in split failures (changepoint)
+# ======================================================================================================================
+
+def _change_lag_days() -> int:
+    """Days from a change to the run that tells it: the week after it must be in (half the window) and the change must
+    sit CHANGE_MIN_SEPARATION_DAYS - 1 days inside the last day that can be scored, so a later day cannot still take
+    its place (at the edge a step on 11-18 first shows on 11-16, then 11-17)."""
+    return CHANGE_WINDOW_DAYS // 2 + CHANGE_MIN_SEPARATION_DAYS - 1
+
+
+def split_failure_change_alerts(split_failures, report_day, faults: Optional[pd.DataFrame] = None,
+                                devices: Optional[list] = None, check_days: int = 1) -> pd.DataFrame:
+    """Phases whose share of failed cycles stepped up and stayed up (traffic_anomaly.changepoint on one value per phase
+    and day): ALERT_COLUMNS, Date the judged day that tells it, Value the share in the week after the change and Usual
+    the week before. A change on day D is told on D + _change_lag_days(). Each day's value leaves out the hours a stop-bar
+    zone of the phase faulted (the day counts when half or more of its cycles are left), holidays, days under
+    CHANGE_MIN_CYCLES cycles and days its zones fail overnight (TREND_NIGHT_SPLIT_FAIL_SHARE)."""
+    if report_day is None or not mi.present(split_failures):
+        return _empty()
+    from traffic_anomaly import changepoint
+    lag, half = _change_lag_days(), CHANGE_WINDOW_DAYS // 2
+    judged = judged_days(report_day, check_days)
+    changes = {d - pd.Timedelta(days=lag): d for d in judged}
+    # a week more than the week before: a holiday or a missing day at the start must not leave the change unscored
+    start, end = min(changes) - pd.Timedelta(days=half + 7), pd.Timestamp(report_day).normalize() + pd.Timedelta(days=1)
+    hours = mi.hourly_split_failures(split_failures, start, end, devices)
+    if hours.empty:
+        return _empty()
+    con = mi.connect()
+    try:
+        con.register('h', hours)
+        con.register('faults', faults if faults is not None else mi.fault_spans())
+        daily = con.execute(f"""
+            WITH x AS (SELECT h.*, CAST(h.hr AS DATE) AS Date, {mi.masked_sql('h', mi.STOP_BAR)} AS bad FROM h),
+            night AS (SELECT DeviceId, Phase, Date FROM x WHERE hour(hr) < 5 GROUP BY ALL
+                      HAVING sum(cycles) >= {TREND_NIGHT_MIN_CYCLES} AND sum(sf) >= {TREND_NIGHT_SPLIT_FAIL_SHARE} * sum(cycles))
+            SELECT DeviceId, Phase, CAST(Date AS TIMESTAMP) AS Date,
+                   sum(sf) FILTER (WHERE NOT bad) / sum(cycles) FILTER (WHERE NOT bad) AS v
+            FROM x ANTI JOIN night USING (DeviceId, Phase, Date)
+            GROUP BY ALL
+            HAVING sum(cycles) FILTER (WHERE NOT bad) >= greatest({CHANGE_MIN_CYCLES}, 0.5 * sum(cycles))
+        """).df()
+    finally:
+        con.close()
+    off = set(mi.holidays(start, end))
+    daily = daily.assign(DeviceId=daily['DeviceId'].astype(str), Phase=daily['Phase'].astype(int),
+                         Date=pd.to_datetime(daily['Date']).astype('datetime64[us]'))
+    daily = daily[~daily['Date'].dt.date.isin(off)]
+    if daily.empty:
+        return _empty()
+    found = changepoint(daily, 'Date', 'v', ['DeviceId', 'Phase'], rolling_window_days=CHANGE_WINDOW_DAYS, robust=False,
+                        score_threshold=CHANGE_SCORE_THRESHOLD, min_separation_days=CHANGE_MIN_SEPARATION_DAYS,
+                        min_samples=CHANGE_MIN_DAYS, recent_days_for_validation=CHANGE_HOLD_DAYS)
+    found = found.assign(Date=pd.to_datetime(found['Date']).dt.normalize())
+    found = found[(found['avg_diff'] >= CHANGE_MIN_RISE) & found['Date'].isin(list(changes))]
+    if found.empty:
+        return _empty()
+    # the middle day of the week after CHANGE_MIN_RISE over the middle day of the week before too: one big day in a
+    # noisy phase lifts the week's average and its variance, not its middle (04007 phase 5, 54 % on 11-21 alone)
+    half_week = pd.Timedelta(days=half)
+
+    def middle_rise(r) -> float:
+        x = daily[(daily['DeviceId'] == r.DeviceId) & (daily['Phase'] == r.Phase)]
+        before = x.loc[(x['Date'] >= r.Date - half_week) & (x['Date'] < r.Date), 'v']
+        after = x.loc[(x['Date'] >= r.Date) & (x['Date'] < r.Date + half_week), 'v']
+        return after.median() - before.median()
+    found = found[[middle_rise(r) >= CHANGE_MIN_RISE for r in found.itertuples()]]
+    if found.empty:
+        return _empty()
+    out = pd.DataFrame({
+        'DeviceId': found['DeviceId'].astype(str).values, 'Date': [changes[d] for d in found['Date']],
+        'Phase': found['Phase'].astype(int).values,
+        'Text': [f"Phase {int(r.Phase)} has left a queue on {100 * r.avg_after:.0f} % of cycles since {_day_label(r.Date)}, "
+                 f"against {100 * r.avg_before:.0f} % in the week before, and it held for the week after." for r in found.itertuples()],
+        'Hours': [[] for _ in range(len(found))], 'Value': found['avg_after'].values, 'Usual': found['avg_before'].values})
+    return _latest_per_phase([out[ALERT_COLUMNS]], report_day)
 
 
 # ======================================================================================================================

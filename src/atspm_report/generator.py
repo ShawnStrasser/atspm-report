@@ -22,6 +22,7 @@ from .statistical_analysis import (
 from .visualization import create_atspm_detector_health_plots, create_device_plots, create_phase_skip_plots, create_preempt_plots
 from .focus_overview import (
     BASELINE_DAYS as OVERVIEW_BASELINE_DAYS,
+    DELAY as OVERVIEW_DELAY,
     GREEN as OVERVIEW_GREEN,
     MAX_OUT as OVERVIEW_MAX_OUT,
     NO_WAIT as OVERVIEW_NO_WAIT,
@@ -111,6 +112,7 @@ from .signal_focus import (
     active_detectors,
     detectors_down_together,
     known_detectors,
+    CHART_DELAY as FOCUS_CHART_DELAY,
     CHART_DETECTOR as FOCUS_CHART_DETECTOR,
     OTHER_DETECTORS_ROW as FOCUS_OTHER_DETECTORS_ROW,
     CHART_GREEN as FOCUS_CHART_GREEN,
@@ -138,7 +140,8 @@ from .coordination_check import (
 )
 from . import measure_inputs
 from .measure_checks import (
-    DELAY_RISE, PLATOON_TREND, SPLIT_FAIL_TREND, delay_rise_alerts, trend_alerts,
+    DELAY_RISE, PLATOON_TREND, SPLIT_FAIL_CHANGE, SPLIT_FAIL_TREND, delay_rise_alerts, split_failure_change_alerts,
+    trend_alerts,
     STEP_LOOKBACK_DAYS as DELAY_RISE_LOOKBACK_DAYS,
 )
 from . import timing_insights
@@ -270,6 +273,7 @@ TODAY_SO_FAR_OFF = {
     'coordination_clock_check_enabled': False,
     'split_failure_trend_enabled': False,
     'platoon_ratio_trend_enabled': False,
+    'split_failure_change_enabled': False,
     timing_insights.CONFIG_SWITCH: False,
     'preempt_false_calls_enabled': False,
 }
@@ -511,6 +515,7 @@ ALERT_CONFIG = {
     DELAY_RISE: {'id_cols': ['DeviceId', 'Phase'], 'file_suffix': 'delay_rise_alerts'},
     SPLIT_FAIL_TREND: {'id_cols': ['DeviceId', 'Phase'], 'file_suffix': 'split_failure_trend_alerts'},
     PLATOON_TREND: {'id_cols': ['DeviceId', 'Phase'], 'file_suffix': 'platoon_ratio_trend_alerts'},
+    SPLIT_FAIL_CHANGE: {'id_cols': ['DeviceId', 'Phase'], 'file_suffix': 'split_failure_change_alerts'},
     # Timing Insights (timing_insights): how each phase uses its green; Phase 0 for Max Capacity (the whole signal).
     timing_insights.ALERT_TYPE: {'id_cols': timing_insights.ID_COLUMNS, 'file_suffix': 'timing_insight_alerts'},
 }
@@ -674,7 +679,13 @@ class ReportGenerator:
             - split_failure_trend_enabled / platoon_ratio_trend_enabled (bool): Each phase's daily split failures or
               platoon ratio against its earlier days of the same kind, a rise that lasted several days
               (measure_checks); needs split_failures or platoon_ratio over historical_window_days, and quietly does
-              nothing before 11 weekdays (5 weekend days) of them. Default: False
+              nothing before 11 weekdays (5 weekend days) of them. The platoon ratio is judged only in coordinated
+              hours (coordination_agg: cycle length over 0, plan not 254 or 255) and only from 2026-11-16, when atspm's
+              platoon ratio changed (measure_checks.PLATOON_FROM). Default: False
+            - split_failure_change_enabled (bool): Alert a phase whose share of failed cycles stepped up by 10 points
+              or more and held for the week after (a changepoint, traffic_anomaly.changepoint, a week before against a
+              week after; measure_checks.split_failure_change_alerts); told 9 days after the change. Needs
+              split_failures over the 23 days before the report day. Default: False
             - measure_check_days (int): Most days those three checks judge in one run: the report day and the earlier
               days the last report did not cover (by the detector health history, as its window), so a Monday run after
               a Friday run judges Friday to Sunday. Without that history, all of them. Default: 3
@@ -792,6 +803,7 @@ class ReportGenerator:
             'delay_rise_check_enabled': False,
             'split_failure_trend_enabled': False,
             'platoon_ratio_trend_enabled': False,
+            'split_failure_change_enabled': False,
             'measure_check_days': 3,
             # Timing Insights: off until approved.
             timing_insights.CONFIG_SWITCH: False,
@@ -1439,7 +1451,7 @@ class ReportGenerator:
 
         # Checks on atspm's per-phase measures, each behind its own switch; none takes part in Signal Focus.
         measure_devices = signals['DeviceId'].astype(str).unique().tolist()
-        for alert_type in (DELAY_RISE, SPLIT_FAIL_TREND, PLATOON_TREND, timing_insights.ALERT_TYPE):
+        for alert_type in (DELAY_RISE, SPLIT_FAIL_TREND, PLATOON_TREND, SPLIT_FAIL_CHANGE, timing_insights.ALERT_TYPE):
             new_alerts[alert_type] = pd.DataFrame()
         if report_day is not None:
             # The report day and the earlier days the last report did not cover (a Monday run judges Friday to Sunday).
@@ -1458,7 +1470,12 @@ class ReportGenerator:
                     new_alerts[alert_type] = trend_alerts(alert_type, table, report_day, measure_faults,
                                                           history_days=self.config['historical_window_days'],
                                                           recency_days=self.config['alert_recency_days'],
-                                                          devices=measure_devices, check_days=check_days)
+                                                          devices=measure_devices, check_days=check_days,
+                                                          coordination=coordination_agg)
+            if self.config['split_failure_change_enabled'] and split_failures is not None:
+                log_message("Checking for lasting rises in split failures...", 1, verbosity)
+                new_alerts[SPLIT_FAIL_CHANGE] = split_failure_change_alerts(split_failures, report_day, measure_faults,
+                                                                            devices=measure_devices, check_days=check_days)
             if self.config[timing_insights.CONFIG_SWITCH] and split_failures is not None and not _is_empty(terminations):
                 log_message("Checking timing insights (green use by phase)...", 1, verbosity)
                 # the measure faults with the count zones too (Downstream Bottleneck reads them)
@@ -1871,7 +1888,8 @@ class ReportGenerator:
             updated_preempt_history, chart_counts, atspm_info, atspm_window,
             ped_press_counts if not _is_empty(ped_press_counts) else None, ped_services, ped_inputs_table,
             term_hourly=term_hourly, ped_cycles=ped_cycles,
-            usual_counts=_to_pandas(detector_usual_counts) if not _is_empty(detector_usual_counts) else None)
+            usual_counts=_to_pandas(detector_usual_counts) if not _is_empty(detector_usual_counts) else None,
+            delay_inputs=(approach_delay, arrival_on_green, measure_faults))
 
         log_message("Plots created successfully", 1, verbosity)
         
@@ -1925,7 +1943,7 @@ class ReportGenerator:
             coordination_figures=coordination_figures,
             ongoing_coordination_figures=ongoing_coordination_figures,
             measure_alerts={alert_type: final_alerts.get(alert_type) for alert_type in
-                            (DELAY_RISE, SPLIT_FAIL_TREND, PLATOON_TREND)},
+                            (DELAY_RISE, SPLIT_FAIL_TREND, PLATOON_TREND, SPLIT_FAIL_CHANGE)},
             insight_alerts=final_alerts.get(timing_insights.ALERT_TYPE),
             insight_waiting=insight_waiting,
             maxout_hourly=maxout_hourly,
@@ -2096,7 +2114,7 @@ class ReportGenerator:
 
     def _signal_focus_figures(self, focus, new_alerts, held_back, signals, hourly_data, preempt_calls, preempt_history,
                               detector_counts, detector_table, window, ped_presses, ped_services=None, ped_inputs=None,
-                              term_hourly=None, ped_cycles=None, usual_counts=None) -> dict:
+                              term_hourly=None, ped_cycles=None, usual_counts=None, delay_inputs=None) -> dict:
         """{signal: (figure, width, height, chart kinds) charts} for the signals of every report's Signal Focus, in the order of its table.
 
         First one overview (focus_overview): the faults of its detectors and buttons over the max outs, waits and greens of the
@@ -2104,7 +2122,16 @@ class ReportGenerator:
         its detector charts cover. Then the detector charts, the phases hurt first (none when every detector was down at once: the
         overview shows that), the preempt section's charts of its preempt alerts, and its ped buttons' chart. Conflicts,
         clearance and alarms have no chart.
+
+        delay_inputs: (approach_delay, arrival_on_green, measure_faults). The phases whose harm the triage told as delay per
+        vehicle get a delay per vehicle panel in place of their wait, without the hours whose advance zones had a fault.
         """
+        approach_delay, arrival_on_green, measure_faults = delay_inputs or (None, None, None)
+
+        def delay_hours(device):
+            hours = measure_inputs.hourly_delay(approach_delay, arrival_on_green, start - pd.Timedelta(days=OVERVIEW_BASELINE_DAYS),
+                                                end, [device])
+            return measure_inputs.unmasked(hours, measure_faults, measure_inputs.ADVANCE)
         per_signal = self.config['signal_focus_charts_per_signal']
         wanted = {}
         for rows in focus.values():
@@ -2172,11 +2199,13 @@ class ReportGenerator:
             in_window = mine[(stamps >= start) & (stamps < end)] if not mine.empty else mine
             all_phases = sorted(in_window.loc[in_window['Total'] > 0, 'Phase'].astype(int).unique()) if not in_window.empty else []
             panels = []
-            for kind, chart in ((OVERVIEW_MAX_OUT, FOCUS_CHART_MAX_OUT), (OVERVIEW_WAIT, FOCUS_CHART_WAIT), (OVERVIEW_GREEN, FOCUS_CHART_GREEN)):
+            for kind, chart in ((OVERVIEW_MAX_OUT, FOCUS_CHART_MAX_OUT), (OVERVIEW_DELAY, FOCUS_CHART_DELAY), (OVERVIEW_WAIT, FOCUS_CHART_WAIT),
+                                (OVERVIEW_GREEN, FOCUS_CHART_GREEN)):
                 wanted_phases = phases.get(chart)
                 if not wanted_phases:
                     continue
-                data = of_device(waits, device) if kind == OVERVIEW_WAIT else mine
+                data = (of_device(waits, device) if kind == OVERVIEW_WAIT else delay_hours(device) if kind == OVERVIEW_DELAY
+                        else mine)
                 series = overview_measure(kind, data, wanted_phases)
                 if series.empty:
                     continue

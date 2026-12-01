@@ -579,6 +579,16 @@ def test_wait_and_max_out_rises_name_the_phases_only():
     assert harm[1:] == ['Phase wait rose on phases 2, 3 & 5', 'Max-outs rose on phase 4']
 
 
+def test_a_rise_told_as_delay_per_vehicle_names_its_own_chart():
+    facts = ('[{"text": "Delay per vehicle, normal to during the fault (3 h): Ph4 10 to 25 s", "chart": "delay", "phases": [4]},'
+             ' {"text": "Phase wait, normal to during the fault (3 h): Ph2 20 to 40 s", "chart": "wait", "phases": [2]}]')
+    problems, _ = problems_of(atspm_detector_health=[health('A', 5, tier=OTHER_PHASES, ImpactLines=facts)])
+    harm = problems.iloc[0]['Harm']
+    assert [(line['text'], line['chart']) for line in harm[1:]] == [
+        ('Delay per vehicle rose on phase 4', 'delay'), ('Phase wait rose on phase 2', 'wait')]
+    assert problems.iloc[0]['Phases'] == {'delay': {4}, 'wait': {2}}
+
+
 def test_a_rise_on_every_phase_the_signal_runs_reads_all_phases():
     facts = '[{"text": "Phase wait, normal to during the fault (3 h): Ph2 20 to 45 s, Ph4 30 to 41 s, Ph6 9 to 30 s", "chart": "wait", "phases": [2, 4, 6]}]'
     alerts = frames(atspm_detector_health=[health('A', 5, tier=OTHER_PHASES, ImpactLines=facts)])

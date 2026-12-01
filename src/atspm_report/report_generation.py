@@ -62,11 +62,12 @@ HEADING_ROOM = 2.0*inch
 
 def _measure_sections(alerts, ongoing, signals_df, region, max_rows, ongoing_limit, waiting=None) -> list:
     """(title, rows, total, ongoing rows, ongoing total) of each section of the checks on atspm's per-phase measures, in
-    report order: the delay rise and the two trends. waiting: every ongoing alert, for the ongoing totals when the
+    report order: the delay rise, the two trends and the lasting rise in split failures. waiting: every ongoing alert, for the ongoing totals when the
     rotation cut them (see _waiting_total)."""
     alerts, ongoing = alerts or {}, ongoing or {}
     sections = []
-    for alert_type in (measure_checks.DELAY_RISE, measure_checks.SPLIT_FAIL_TREND, measure_checks.PLATOON_TREND):
+    for alert_type in (measure_checks.DELAY_RISE, measure_checks.SPLIT_FAIL_TREND, measure_checks.PLATOON_TREND,
+                       measure_checks.SPLIT_FAIL_CHANGE):
         rows, total = measure_checks.prepare_measure_table(alerts.get(alert_type), signals_df, region, max_rows)
         later, total_later = measure_checks.prepare_measure_table(ongoing.get(alert_type), signals_df, region, ongoing_limit)
         total_later = _waiting_total(waiting, alert_type, total_later, lambda frame: measure_checks.prepare_measure_table(

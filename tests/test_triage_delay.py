@@ -1,4 +1,6 @@
-"""Delay per vehicle in the detector triage's Impact: wording and the number shown only, never the tier."""
+"""Delay per vehicle in the detector triage's Impact: wording, the number shown and the Signal Focus chart, never the tier."""
+
+import json
 
 import duckdb
 import pandas as pd
@@ -27,10 +29,14 @@ def test_harm_is_told_as_delay_per_vehicle_where_it_was_measured():
     told = rank([FAULT], WAIT_UP, approach_delay=ad, arrival_on_green=aog).iloc[0]
     assert plain.ImpactText == PHASE_WAIT_TEXT
     assert told.ImpactText == 'Delay per vehicle on other phases up 15 s on average over 4 h: Ph4 10 to 25 s'
-    # The tier, its numbers and the Signal Focus lines (and their wait chart) do not change.
-    for column in ('Tier', 'HurtPhases', 'OtherWaitUp', 'HarmProbability', 'ImpactLines'):
+    # The tier and its numbers do not change.
+    for column in ('Tier', 'HurtPhases', 'OtherWaitUp', 'HarmProbability'):
         assert told[column] == plain[column]
     assert told.Tier == OTHER_PHASES
+    # The Signal Focus line and its chart tell delay per vehicle too, in place of the phase wait.
+    assert json.loads(plain.ImpactLines)[0]['chart'] == 'wait'
+    assert json.loads(told.ImpactLines) == [
+        {'text': 'Delay per vehicle, normal to during the fault (4 h): Ph4 10 to 25 s', 'chart': 'delay', 'phases': [4]}]
 
 
 def test_relations_give_the_same_words():
@@ -93,6 +99,14 @@ def test_some_phases_without_delay_keep_their_phase_wait_after_the_delay():
                detectors=detectors, approach_delay=ad, arrival_on_green=aog).iloc[0]
     assert row.ImpactText.startswith('Delay per vehicle on other phases up 15 s on average over 4 h: Ph4 10 to 25 s')
     assert row.ImpactText.endswith('; phase wait Ph2 20 to 40 s')
+    # Each on its own chart: delay per vehicle for phase 4, phase wait for phase 2.
+    assert [(fact['chart'], fact['phases']) for fact in json.loads(row.ImpactLines)] == [('delay', [4]), ('wait', [2])]
+
+
+def test_delay_that_did_not_rise_keeps_the_wait_chart():
+    ad, aog = measures(delay_in_fault=10.0)
+    row = rank([FAULT], WAIT_UP, approach_delay=ad, arrival_on_green=aog).iloc[0]
+    assert [fact['chart'] for fact in json.loads(row.ImpactLines)] == ['wait']
 
 
 def test_tables_with_no_rows_for_the_harmed_signal_keep_the_phase_wait_wording():

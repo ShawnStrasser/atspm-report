@@ -127,15 +127,16 @@ def test_measures_given_with_their_checks_off_leave_the_report_as_it_was():
 def test_checks_switched_on_without_their_tables_do_nothing():
     inputs = _inputs()
     config = {'figures_per_device': 1, 'verbosity': 0, 'delay_rise_check_enabled': True, 'split_failure_trend_enabled': True,
-              'platoon_ratio_trend_enabled': True, 'timing_insights_enabled': True,
+              'platoon_ratio_trend_enabled': True, 'timing_insights_enabled': True, 'split_failure_change_enabled': True,
               }
     result = ReportGenerator(config).generate(**inputs)
-    assert all(result['alerts'][t].empty for t in ('delay_rise', 'split_failure_trend', 'platoon_ratio_trend', 'timing_insights'))
+    assert all(result['alerts'][t].empty for t in ('delay_rise', 'split_failure_trend', 'platoon_ratio_trend', 'timing_insights',
+                                                   'split_failure_change'))
 
 
 def test_signal_focus_does_not_read_the_new_alert_types():
     from atspm_report.signal_focus import collect_problems
     row = pd.DataFrame({'DeviceId': ['A'], 'Date': [pd.Timestamp('2026-11-13')], 'Phase': [4], 'Text': ['x']})
-    told, _ = collect_problems({'delay_rise': row, 'split_failure_trend': row, 'platoon_ratio_trend': row,
+    told, _ = collect_problems({'delay_rise': row, 'split_failure_trend': row, 'platoon_ratio_trend': row, 'split_failure_change': row,
                                 'timing_insights': row.assign(Check='Premature Gap-Out')})
     assert told.empty

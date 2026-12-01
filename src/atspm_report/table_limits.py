@@ -18,7 +18,7 @@ import pandas as pd
 
 from .atspm_detector_health import ALERT_TYPE as DETECTOR_HEALTH, FAULT_STATUSES, affects_operations
 from .preempt_cascade import SECTION_EV
-from .measure_checks import DELAY_RISE, PLATOON_TREND, SPLIT_FAIL_TREND
+from .measure_checks import DELAY_RISE, PLATOON_TREND, SPLIT_FAIL_CHANGE, SPLIT_FAIL_TREND
 from . import timing_insights
 
 STATE_COLUMNS = ['AlertType', 'Key', 'LastShown']
@@ -39,6 +39,7 @@ SEVERITY = {
     DELAY_RISE: None,
     SPLIT_FAIL_TREND: None,
     PLATOON_TREND: None,
+    SPLIT_FAIL_CHANGE: None,
 }
 
 # The two Detector Health tables with the urgency tiers (labels of the rotation's tables).

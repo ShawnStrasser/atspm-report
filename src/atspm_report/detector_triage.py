@@ -516,24 +516,37 @@ DELAY_MIN_COVER = 0.8
 DELAY_MIN_RISE_SECONDS = 1.0
 
 
-def _delay_words(row: pd.Series, over: str, waits: pd.DataFrame, delay: dict) -> Optional[str]:
-    """'Delay per vehicle on other phases up 8 s on average over 4 h: Ph4 10 to 18 s', with the named phases that have no
-    delay told by their phase wait after it; None when no named phase has a usable delay, or it did not rise."""
-    usable = [p for p in waits.itertuples() if int(p.Phase) in delay]
+def _delay_split(waits: pd.DataFrame, delay: Optional[dict]) -> Optional[tuple]:
+    """(average rise in delay per vehicle, the phases whose delay rose, the waits of the phases without a usable delay) of
+    a wait harm's named phases (waits), or None when none has a usable delay or it did not rise: then it is told by phase
+    wait. The phases with a usable delay that did not rise are in the average but named in neither."""
+    usable = [p for p in waits.itertuples() if int(p.Phase) in (delay or {})]
     if not usable:
         return None
     vehicles = sum(delay[int(p.Phase)]['veh'] for p in usable)
     rise = sum(delay[int(p.Phase)]['veh'] * (delay[int(p.Phase)]['dpv'] - delay[int(p.Phase)]['dpv_n']) for p in usable) / vehicles
     if rise < DELAY_MIN_RISE_SECONDS:
         return None
+    rose = [int(p.Phase) for p in usable if delay[int(p.Phase)]['dpv'] - delay[int(p.Phase)]['dpv_n'] >= DELAY_MIN_RISE_SECONDS]
+    return rise, rose, waits[~waits['Phase'].astype(int).isin(delay)]
+
+
+def _delay_named(phases: list, delay: dict) -> list:
+    return [f"Ph{phase} {delay[phase]['dpv_n']:.0f} to {delay[phase]['dpv']:.0f} s" for phase in phases]
+
+
+def _delay_words(row: pd.Series, over: str, waits: pd.DataFrame, delay: dict) -> Optional[str]:
+    """'Delay per vehicle on other phases up 8 s on average over 4 h: Ph4 10 to 18 s', with the named phases that have no
+    delay told by their phase wait after it; None when no named phase has a usable delay, or it did not rise."""
+    split = _delay_split(waits, delay)
+    if split is None:
+        return None
+    rise, rose, rest = split
     whose = 'its phases' if row['SignalWide'] else 'other phases'
     # As with the waits, the phases named are the ones whose delay rose; the average is over all of them.
-    named = [f"Ph{int(p.Phase)} {delay[int(p.Phase)]['dpv_n']:.0f} to {delay[int(p.Phase)]['dpv']:.0f} s" for p in usable
-             if delay[int(p.Phase)]['dpv'] - delay[int(p.Phase)]['dpv_n'] >= DELAY_MIN_RISE_SECONDS]
-    text = f"Delay per vehicle on {whose} up {rise:.0f} s on average {over}: {_phase_list(named)}"
-    rest = [f"Ph{int(p.Phase)} {p.wait_n:.0f} to {p.wait:.0f} s" for p in waits.itertuples() if int(p.Phase) not in delay]
-    if rest:
-        text += f"; phase wait {_phase_list(rest)}"
+    text = f"Delay per vehicle on {whose} up {rise:.0f} s on average {over}: {_phase_list(_delay_named(rose, delay))}"
+    if not rest.empty:
+        text += f"; phase wait {_phase_list([f'Ph{int(p.Phase)} {p.wait_n:.0f} to {p.wait:.0f} s' for p in rest.itertuples()])}"
     return text
 
 
@@ -581,9 +594,10 @@ def _impact_text(row: pd.Series, phases: pd.DataFrame, delay: Optional[dict] = N
     return text, []
 
 
-def _impact_facts(row: pd.Series, phases: pd.DataFrame) -> list:
+def _impact_facts(row: pd.Series, phases: pd.DataFrame, delay: Optional[dict] = None) -> list:
     """What a fault that hurt service was measured to do, in full, every phase named, with no estimates: one {text, chart, phases} per
-    measure, chart being the kind of chart that shows it. Empty for a fault with no measured effect."""
+    measure, chart being the kind of chart that shows it. Empty for a fault with no measured effect. delay: as for _impact_text;
+    the phases whose harm it tells as delay per vehicle get a 'delay' fact (and chart) in place of their phase wait."""
     hours = row['FaultHours']
     during = f"during the fault ({hours * 60:.0f} min)" if hours < 1 else f"during the fault ({round(hours * 2) / 2:g} h)"
     tier = row['Tier']
@@ -605,8 +619,15 @@ def _impact_facts(row: pd.Series, phases: pd.DataFrame) -> list:
     facts = []
     if row['WaitHarm']:
         waits = phases[(phases['wait'] - phases['wait_n'] >= NAMED_WAIT_SECONDS) & phases['veh_w'].gt(0)].sort_values('extra_veh_s', ascending=False)
-        named = ', '.join(f"Ph{int(p.Phase)} {p.wait_n:.0f} to {p.wait:.0f} s" for p in waits.itertuples())
-        facts.append({'text': f"Phase wait, normal to {during}: {named}", 'chart': 'wait', 'phases': waits['Phase'].astype(int).tolist()})
+        split = _delay_split(waits, delay)
+        if split is not None:
+            _, rose, waits = split
+            if rose:
+                facts.append({'text': f"Delay per vehicle, normal to {during}: {', '.join(_delay_named(rose, delay))}",
+                              'chart': 'delay', 'phases': rose})
+        if split is None or not waits.empty:
+            named = ', '.join(f"Ph{int(p.Phase)} {p.wait_n:.0f} to {p.wait:.0f} s" for p in waits.itertuples())
+            facts.append({'text': f"Phase wait, normal to {during}: {named}", 'chart': 'wait', 'phases': waits['Phase'].astype(int).tolist()})
     if row['MaxOutHarm']:
         served = phases[phases['services'] > 0].assign(
             pct_n=lambda t: 100.0 * t['maxouts_n'] / t['services'], pct=lambda t: 100.0 * t['maxouts'] / t['services'])
@@ -794,8 +815,12 @@ def _retell_with_delay(con, ranked: pd.DataFrame, phases: pd.DataFrame, days: fl
     for idx, row in harmed.iterrows():
         mine = usable[usable['rid'] == row['rid']]
         delay = {int(r.Phase): {'dpv': float(r.dpv), 'dpv_n': float(r.dpv_n), 'veh': float(r.veh)} for r in mine.itertuples()}
-        text, _ = _impact_text(row, _own_phase(row.to_dict(), phases_of.get(row['rid'], phases.head(0)), days)['judged'], delay)
+        mine_judged = _own_phase(row.to_dict(), phases_of.get(row['rid'], phases.head(0)), days)['judged']
+        text, _ = _impact_text(row, mine_judged, delay)
         ranked.at[idx, 'ImpactText'] = text
+        if delay:
+            # The Signal Focus lines and their charts tell the same: the delay chart for the phases told by delay.
+            ranked.at[idx, 'ImpactLines'] = json.dumps(_impact_facts(row, mine_judged, delay))
         if notes is not None:
             seen = set(found.loc[found['rid'] == row['rid'], 'Phase'].astype(int))
             told_delay = text.startswith('Delay per vehicle') or '. Delay per vehicle' in text

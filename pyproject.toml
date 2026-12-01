@@ -28,6 +28,7 @@ dependencies = [
     "numpy>=2.5.0",
     "reportlab>=5.1.0",
     "matplotlib>=3.11.0",
+    "traffic-anomaly>=3.0.0",
 ]
 
 [project.optional-dependencies]
