@@ -1141,6 +1141,26 @@ class TestPhaseSkipVisualization(unittest.TestCase):
         self.assertIn("2026-02-01 to 2026-02-03", axis.get_title())
         self.assertEqual(axis.title.get_fontsize(), 14)
 
+    def test_phase_skip_chart_zooms_to_the_latest_skip_day_and_the_skips_of_its_week(self):
+        # Two weeks of bins; skips on 11-03, 11-10 and 11-13. The chart spans the whole days 11-10 to 11-13: the
+        # latest skip day, back to the earliest skip within a week of it (11-03 is further back).
+        stamps = pd.date_range("2026-11-01", "2026-11-14 23:45", freq="15min")
+        skip_at = pd.to_datetime(["2026-11-03 08:00", "2026-11-10 17:15", "2026-11-13 07:30"])
+        phase_waits = pd.DataFrame({"TimeStamp": stamps, "DeviceId": "1", "Phase": 1, "AvgPhaseWait": 10.0,
+                                    "MaxPhaseWait": 15.0, "TotalSkips": stamps.isin(skip_at).astype(int),
+                                    "AlertPhase": True})
+        cycles = pd.DataFrame({"TimeStamp": stamps, "DeviceId": "1", "CycleLength": 80.0})
+        axis = create_phase_skip_plots(phase_waits, self.signals, self.rankings, 1, cycles)[0][0].axes[0]
+        left, right = (mdates.num2date(x).replace(tzinfo=None) for x in axis.get_xlim())
+        self.assertEqual((left, right), (pd.Timestamp("2026-11-10"), pd.Timestamp("2026-11-14")))
+        self.assertIn("2026-11-10 to 2026-11-13", axis.get_title())
+
+        # The only skip of its week: that one day.
+        lone = phase_waits.assign(TotalSkips=stamps.isin(skip_at[1:2]).astype(int))
+        axis = create_phase_skip_plots(lone, self.signals, self.rankings, 1, cycles)[0][0].axes[0]
+        left, right = (mdates.num2date(x).replace(tzinfo=None) for x in axis.get_xlim())
+        self.assertEqual((left, right), (pd.Timestamp("2026-11-10"), pd.Timestamp("2026-11-11")))
+
     def test_time_axis_uses_date_only_for_daily_multi_day_data(self):
         fig, ax = matplotlib.pyplot.subplots()
         timestamps = pd.date_range("2026-02-01", periods=3, freq="D")

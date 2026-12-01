@@ -13,6 +13,8 @@
 
 ### Changed
 
+- **Phase skip charts zoom to the skips**: the latest day with a skip on an alerted phase, widened back (whole days, at most a week) only as far as the other skips of that week (`visualization.SKIP_ZOOM_MAX_DAYS`).
+- **Note where delay per vehicle tells the harm**: "Delay per vehicle shown when advance detection is available, otherwise phase wait is used." under the detector health tables (new and ongoing) and under a Signal Focus signal that tells it.
 - **Falling platoon ratio only in coordinated hours** (cycle length over 0, plan not 254 or 255, from `coordination_agg`; `trend_alerts(coordination=)`) and only from 2026-11-16, when atspm's platoon ratio changed (`measure_checks.PLATOON_FROM`); without coordination it judges nothing. The delay rise alert's "arrivals on green fell too" sentence follows the same rule.
 - **The sudden rise in delay tells the platoon ratio, not arrivals on green**: "Platoon ratio fell too, from 1.30 to 0.85."
 - **Held-back measure checks need a lasting change** (all three still off by default). Sudden rise in delay: a rise is told only when the next day of the same kind still has it in the same hours (`measure_checks.STEP_CONFIRM_NEXT_DAY`, `delay_rise_alerts(confirm=)`; the alert names both days). Rising split failures and falling platoon ratio: no one-day rule by default (`jump` None), and every recent day must carry at least half the rise, so one big day no longer lifts the recent average into an alert.

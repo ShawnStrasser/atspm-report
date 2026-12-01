@@ -596,3 +596,22 @@ def test_a_rise_on_every_phase_the_signal_runs_reads_all_phases():
     some, _ = collect_problems(alerts, None, None, INFO, signal_phases={'A': [2, 4, 6, 8]})
     assert every.iloc[0]['Harm'][1]['text'] == 'Phase wait rose on all phases'
     assert some.iloc[0]['Harm'][1]['text'] == 'Phase wait rose on phases 2, 4 & 6'
+
+
+def test_delay_note_only_where_delay_per_vehicle_tells_the_harm():
+    from atspm_report.report_generation import DELAY_NOTE, _delay_note, _signal_focus_section, _tells_delay
+    styles = getSampleStyleSheet()
+    styles.add(styles['Heading2'].clone('SectionHeading'))
+    styles.add(styles['Heading3'].clone('SubsectionHeading'))
+    assert _tells_delay(pd.DataFrame({'Impact': ['Delay per vehicle on other phases up 8 s on average over 4 h']}))
+    assert not _tells_delay(pd.DataFrame({'Impact': ['Phase wait on other phases up 8 s']})) and not _tells_delay(None)
+    assert DELAY_NOTE in _delay_note(True, styles)[0].text and _delay_note(False, styles) == []
+
+    def section(chart):
+        rows = pd.DataFrame([{'DeviceId': 'A', 'Rank': 1, 'Signal': 'A', 'Rows': [
+            {'type': 'Detector', 'lines': [{'text': 'Det 2 stuck on', 'chart': chart}]}]}])
+        flat = []
+        for element in _signal_focus_section(rows, {}, styles):
+            flat.extend(getattr(element, '_content', [element]))
+        return ' '.join(getattr(element, 'text', '') for element in flat)
+    assert DELAY_NOTE in section('delay') and DELAY_NOTE not in section('wait')

@@ -42,7 +42,7 @@ from .coordination_check import (
     ALERT_TYPE as COORDINATION_ALERT_TYPE,
     SECTION_TITLE as COORDINATION_TITLE,
 )
-from .signal_focus import SECTION_TITLE as SIGNAL_FOCUS_TITLE, SERVICE_ROW as FOCUS_SERVICE_ROW
+from .signal_focus import SECTION_TITLE as SIGNAL_FOCUS_TITLE, SERVICE_ROW as FOCUS_SERVICE_ROW, CHART_DELAY as FOCUS_CHART_DELAY
 from .detector_triage import URGENT_COLOUR
 from . import measure_checks, measure_section, timing_insights
 from .utils import log_message
@@ -245,9 +245,11 @@ def _ongoing_section(
         chart_width: float = 6.5*inch,
         keep_start: bool = True,
         expected_note: str = SPARKLINE_EXPECTED_NOTE,
+        delay_note: bool = False,
 ) -> list:
     """Build one check's subsection of the Ongoing Issues section, or nothing when there is nothing ongoing. keep_start: its
-    heading and table header go to the next page unless the table's first rows fit under them."""
+    heading and table header go to the next page unless the table's first rows fit under them. delay_note: DELAY_NOTE
+    under the table when it tells harm by delay per vehicle (the detector health tables)."""
     if not _has_rows(rows_df):
         return []
 
@@ -266,6 +268,7 @@ def _ongoing_section(
     if keep_start:
         elements.insert(0, _keep_with_table_start(table, 1.2*inch))
     elements.extend(table)
+    elements.extend(_delay_note(delay_note and _tells_delay(rows_df), styles))
     elements.append(Spacer(1, 0.3*inch))
     elements.extend(_chart_flowables(figures or [], chart_height, chart_width))
     return elements
@@ -310,6 +313,20 @@ def _keep_with_table_start(table: list, heading_height: float = 0.7*inch) -> Con
     return CondPageBreak(heading_height + (getattr(table[-1], 'start_height', 0.0) if table else 0.0))
 
 
+# Under a table or a signal whose harm is told by delay per vehicle (user, 2026-12-01).
+DELAY_NOTE = 'Delay per vehicle shown when advance detection is available, otherwise phase wait is used.'
+
+
+def _delay_note(used: bool, styles) -> list:
+    """DELAY_NOTE in italics, when delay per vehicle was told in place of phase wait."""
+    return [Paragraph(f"<i>{escape(DELAY_NOTE)}</i>", styles['Normal']), Spacer(1, 0.1*inch)] if used else []
+
+
+def _tells_delay(rows: pd.DataFrame) -> bool:
+    """Whether a detector health table tells any harm by delay per vehicle."""
+    return rows is not None and not rows.empty and         rows.astype(str).apply(lambda column: column.str.contains('Delay per vehicle', regex=False)).to_numpy().any()
+
+
 def _focus_table(told: list, drawn: set, styles) -> Table:
     """A signal's problems: problem type, then its problems one to a line. A line whose kind of chart is not among those drawn
     says so; a row with no chart at all says it once, under its type. A line whose chart is not drawn gives its numbers (detail)."""
@@ -347,6 +364,7 @@ def _signal_focus_section(rows: pd.DataFrame, figures: Optional[dict], styles) -
         elements.append(KeepTogether([
             Paragraph(f"{row['Rank']}. {escape(str(row['Signal']))}", styles['SubsectionHeading']),
             _focus_table(row['Rows'], {one for _, _, _, kind in charts for one in ((kind,) if isinstance(kind, str) else kind)}, styles),
+            *_delay_note(any(line.get('chart') == FOCUS_CHART_DELAY for told in row['Rows'] for line in told['lines']), styles),
         ]))
         elements.append(Spacer(1, 0.15*inch))
         for figure, width, height, _ in charts:
@@ -1390,11 +1408,13 @@ def _generate_pdf_report(
                     content.append(Paragraph(title, styles['SubsectionHeading']))
                     content.append(Spacer(1, 0.1*inch))
                     content.extend(part)
+                    content.extend(_delay_note(_tells_delay(rows), styles))
                     content.append(Spacer(1, 0.3*inch))
                     if position == 0:
                         content.extend(_chart_flowables(region_atspm_health_figures.get('fault', []), **atspm_chart))
             elif fault_table:
                 content.extend(fault_table)
+                content.extend(_delay_note(_tells_delay(region_atspm_fault_rows), styles))
                 content.append(Spacer(1, 0.3*inch))
                 content.extend(_chart_flowables(region_atspm_health_figures.get('fault', []), **atspm_chart))
             for rows, total, title, key, limit in (
@@ -1416,7 +1436,7 @@ def _generate_pdf_report(
         if ongoing_ranked_together:
             for position, (title, rows, total) in enumerate(fault_parts(ongoing_atspm_health, ongoing_fault_limit, ongoing_waiting)):
                 ongoing_content.extend(_ongoing_section(
-                    f"{ATSPM_DETECTOR_HEALTH_TITLE}: {title}", rows, total, styles, fault_limit,
+                    f"{ATSPM_DETECTOR_HEALTH_TITLE}: {title}", rows, total, styles, fault_limit, delay_note=True,
                     figures=region_ongoing_atspm_health_figures if position == 0 else None,
                     include_trend='Sparkline_Data' in rows.columns, trend_header=ATSPM_HOURLY_HEADER,
                     chart_height=None, chart_width=7.5*inch, keep_start=True,
@@ -1429,6 +1449,7 @@ def _generate_pdf_report(
                 styles,
                 fault_limit,
                 figures=region_ongoing_atspm_health_figures,
+                delay_note=True,
                 include_trend='Sparkline_Data' in region_atspm_fault_ongoing_rows.columns,
                 trend_header=ATSPM_HOURLY_HEADER,
                 chart_height=None,

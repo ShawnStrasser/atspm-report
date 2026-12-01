@@ -610,6 +610,25 @@ def _wait_line(data: 'pd.DataFrame') -> Tuple['pd.Series', 'pd.Series']:
     return line['TimeStamp'], line['MaxPhaseWait']
 
 
+SKIP_ZOOM_MAX_DAYS = 7
+
+
+def _skip_zoom(device_data: 'pd.DataFrame', alert_column: str = 'AlertPhase') -> Optional[tuple]:
+    """(start, end) of a phase skip chart in whole days (user, 2026-12-01): the latest day with a skip on an alerted
+    phase, widened back to the earliest other skip day within SKIP_ZOOM_MAX_DAYS days of it (that day included), so
+    the chart spans one day up to a week and every skip of that week shows. None when no skip is marked."""
+    if 'TotalSkips' not in device_data.columns or device_data.empty:
+        return None
+    alerted = device_data[device_data[alert_column]] if alert_column in device_data.columns and device_data[alert_column].any()         else device_data
+    skipped = pd.to_numeric(alerted['TotalSkips'], errors='coerce').fillna(0) > 0
+    if not skipped.any():
+        return None
+    days = pd.to_datetime(alerted.loc[skipped, 'TimeStamp']).dt.normalize()
+    last = days.max()
+    first = days[days > last - pd.Timedelta(days=SKIP_ZOOM_MAX_DAYS)].min()
+    return first, last + pd.Timedelta(days=1)
+
+
 def create_phase_skip_plots(
     phase_waits_df: 'pd.DataFrame',
     signals_df: 'pd.DataFrame',
@@ -724,6 +743,15 @@ def create_phase_skip_plots(
 
             if device_data.empty:
                 continue
+            device_cycles = cycle_length_df
+            span = _skip_zoom(device_data, alert_column)
+            if span is not None:
+                device_data = device_data[(device_data['TimeStamp'] >= span[0]) & (device_data['TimeStamp'] < span[1])]
+                if cycle_length_df is not None and not cycle_length_df.empty:
+                    stamps = pd.to_datetime(cycle_length_df['TimeStamp'])
+                    device_cycles = cycle_length_df[(stamps >= span[0]) & (stamps < span[1])]
+                if device_data.empty:
+                    continue
 
             # Match figure size with other individual device charts
             fig = new_figure((10, 5))
@@ -768,8 +796,8 @@ def create_phase_skip_plots(
             # and every wait that crossed the skip threshold gets a marker. The
             # threshold itself is not drawn: the markers say which points crossed
             # it without adding another line to an already busy chart.
-            if cycle_length_df is not None and not cycle_length_df.empty:
-                device_cycle_data = cycle_length_df[cycle_length_df['DeviceId'] == device_id].copy()
+            if device_cycles is not None and not device_cycles.empty:
+                device_cycle_data = device_cycles[device_cycles['DeviceId'] == device_id].copy()
                 if not device_cycle_data.empty:
                     device_cycle_data = device_cycle_data.sort_values('TimeStamp')
                     ax.step(
@@ -838,6 +866,8 @@ def create_phase_skip_plots(
             ax.set_axisbelow(True)
 
             _format_time_axis(ax, device_data['TimeStamp'])
+            if span is not None:
+                ax.set_xlim(span[0], span[1])   # whole days
             _rotate_x_labels(ax, fontsize=12)
             ax.tick_params(axis='both', labelsize=12)
 
