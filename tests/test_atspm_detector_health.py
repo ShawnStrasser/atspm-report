@@ -689,3 +689,20 @@ def test_old_pedestrian_check_is_retired():
     # Pedestrian Button Health (atspm-detector) replaced the daily walks-up, presses-per-walk-down check: no alerts, no history.
     assert 'pedestrian' not in ReportGenerator.ALERT_TYPES
     assert 'ped_erratic_enabled' not in ReportGenerator({'verbosity': 0}).config
+
+
+def test_detectors_held_on_together_with_an_alerting_one_alert_with_it():
+    # 10069 on 2026-11-30: det 7 and 23 (advance) alerted; det 14 and 22 (stop bar), held ON with the same start and end,
+    # had their holds under the bad confidence and stayed under the thresholds. atspm-detector calls it one common failure.
+    from atspm_report.atspm_detector_health import build_atspm_detector_health_alerts
+    words = 'held ON 2 times from Sat 12:36, 35 min in total together with det {} (same start and end: a common failure)'
+    rows = [dict(DeviceId='A', DetectorType='Vehicle', Detector=det, Start=pd.Timestamp('2026-11-30 13:00'),
+                 End=pd.Timestamp('2026-11-30 16:30'), Label='stuck on', Confidence=confidence,
+                 Detail=words.format(mates) if mates else 'held ON 1 time')
+            for det, confidence, mates in ((7, 0.958, '14, 22, 23'), (14, 0.70, '7, 22, 23'), (22, 0.70, '7, 14, 23'),
+                                           (23, 0.958, '7, 14, 22'), (9, 0.6, None))]
+    alerts = build_atspm_detector_health_alerts(pd.DataFrame(rows), '2026-11-30')[0]
+    assert dict(zip(alerts['Detector'], alerts['Status'])) == {7: 'bad', 14: 'bad', 22: 'bad', 23: 'bad'}
+    # With no alerting detector among them, held ON together alone alerts nothing.
+    weak = pd.DataFrame(rows).assign(Confidence=0.7)
+    assert set(build_atspm_detector_health_alerts(weak, '2026-11-30')[0]['Detector']) == set()

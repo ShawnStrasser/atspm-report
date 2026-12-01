@@ -13,7 +13,8 @@
 
 ### Changed
 
-- **Detectors held ON together**: where atspm-detector finds detectors held ON with the same start and end (one common failure), the detector health table and the Signal Focus line say so and name the others ("Det 7, 23 stuck on together with det 14 & 22 (same start and end: one common failure, check the cabinet first)"; `atspm_detector_health.common_failure_words`). Which detectors alert is unchanged.
+- **Detectors held ON together alert together**: a detector atspm-detector found held ON with the same start and end as an alerting detector alerts too, as bad (one common failure), even when its own minutes stay under the thresholds.
+- **Detectors held ON together**: where atspm-detector finds detectors held ON with the same start and end (one common failure), the detector health table and the Signal Focus line say so and name the others ("Det 7, 23 stuck on together with det 14 & 22 (same start and end: one common failure, check the cabinet first)"; `atspm_detector_health.common_failure_words`).
 - **Wider normal range on the Signal Focus overview**: the middle 90% of the earlier days (`focus_overview.NORMAL_SHARE` 0.9, was 0.8), so an ordinary hour rarely falls outside it.
 - **Phase skip charts zoom to the skips**: the latest day with a skip on an alerted phase, widened back (whole days, at most a week) only as far as the other skips of that week (`visualization.SKIP_ZOOM_MAX_DAYS`).
 - **Note where delay per vehicle tells the harm**: "Delay per vehicle shown when advance detection is available, otherwise phase wait is used." under the detector health tables (new and ongoing) and under a Signal Focus signal that tells it.

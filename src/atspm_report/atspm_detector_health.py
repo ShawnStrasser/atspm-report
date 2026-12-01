@@ -441,9 +441,16 @@ def build_atspm_detector_health_alerts(findings: pd.DataFrame, report_date=None,
 
     rows = []
     keys = ['DeviceId', 'DetectorType', 'Detector']
+    # Detectors atspm-detector found held ON with the same start and end as an alerting one are the same common failure
+    # (its rule: bad), so they alert with it, even when their own minutes stay under the thresholds (user, 2026-12-01:
+    # 10069 det 14 and 22, stop-bar zones held ON with det 7 and 23, were left out).
+    common = set()
     for key, group in faults.groupby(keys):
-        if key in at_once or key in alerting:
-            status = 'bad' if key in at_once else alerting[key]
+        if key[1] == VEHICLE and (key in at_once or key in alerting):
+            common.update((key[0], key[1], mate) for mate in held_together_with(group['Detail']))
+    for key, group in faults.groupby(keys):
+        if key in at_once or key in alerting or key in common:
+            status = 'bad' if key in at_once or key in common else alerting[key]
             rows.append((key, FAULT_ISSUE, status, group))
     for (device, kind, detector, label), group in notices.groupby(keys + ['Label']):
         status = INFO_CONDITIONS[label]
