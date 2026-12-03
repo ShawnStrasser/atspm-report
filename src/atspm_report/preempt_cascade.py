@@ -387,6 +387,50 @@ def preempt_episode_days(calls: Optional[pd.DataFrame]) -> pd.DataFrame:
             .rename(columns={'size': 'Count'})[cols])
 
 
+# Kinds of bus a TSP chart marks: a normal priority request, a bus call that ran as a preempt, and one whose
+# priority request was interrupted (pulsed the preempt input but ran no preempt).
+BUS_NORMAL, BUS_RAN_PREEMPT, BUS_INTERRUPTED = 'normal', 'preempt', 'interrupted'
+# Check-ins at one TSP input closer together than this are one bus.
+BUS_CHECK_IN_GAP_SECONDS = 60.0
+
+
+def bus_marks(calls: Optional[pd.DataFrame], events: Optional[pd.DataFrame], device, preempt, start, end) -> pd.DataFrame:
+    """Every bus at one input from start to end, one row each: Time (when it arrived) and Kind.
+
+    Bus calls on the preempt input (``calls`` with Class, one episode a bus) are BUS_RAN_PREEMPT or BUS_INTERRUPTED,
+    counted as build_bus_preempt_alerts counts them. Normal buses never touch the preempt input; they are the TSP
+    check-ins (112, Parameter = the input's number) not within EVIDENCE_SLACK_SECONDS of a bus call, check-ins under
+    BUS_CHECK_IN_GAP_SECONDS apart being one bus.
+    """
+    start, end = pd.Timestamp(start), pd.Timestamp(end)
+    calls = _clean_calls(calls)
+    bus = calls[(calls['DeviceId'] == str(device)) & (calls['Preempt'] == int(preempt)) & calls['Class'].isin(TSP_CLASSES)]
+    bus = bus.sort_values('StartTime', kind='stable').reset_index(drop=True)
+    rows = []
+    windows = []
+    if not bus.empty:
+        bus['Episode'] = _episode_ids(bus)
+        ends = bus['StartTime'] + pd.to_timedelta(bus['Duration'].where(bus['IsValid']).fillna(0).clip(lower=0), unit='s')
+        episodes = bus.assign(End=ends).groupby('Episode').agg(t0=('StartTime', 'min'), t1=('End', 'max'), Class=('Class', 'first'))
+        windows = list(zip(episodes['t0'], episodes['t1']))
+        for t0, cls in zip(episodes['t0'], episodes['Class']):
+            rows.append((t0, BUS_RAN_PREEMPT if cls == CLASS_BUS_PREEMPT else BUS_INTERRUPTED))
+    events = _clean_events(events)
+    check_ins = events.loc[(events['DeviceId'] == str(device)) & (events['EventId'] == EVENT_TSP_CHECK_IN)
+                           & (events['Parameter'] == int(preempt)), 'TimeStamp'].sort_values().reset_index(drop=True)
+    if not check_ins.empty:
+        slack = pd.Timedelta(seconds=EVIDENCE_SLACK_SECONDS)
+        groups = check_ins.diff().dt.total_seconds().gt(BUS_CHECK_IN_GAP_SECONDS).cumsum()
+        spans = check_ins.groupby(groups).agg(['min', 'max'])
+        on_call = np.zeros(len(spans), dtype=bool)
+        for t0, t1 in windows:
+            on_call |= ((spans['min'] <= t1 + slack) & (spans['max'] >= t0 - slack)).to_numpy()
+        rows += [(t, BUS_NORMAL) for t in spans.loc[~on_call, 'min']]
+    marks = pd.DataFrame(rows, columns=['Time', 'Kind'])
+    marks = marks[(marks['Time'] >= start) & (marks['Time'] < end)]
+    return marks.sort_values('Time', kind='stable').reset_index(drop=True)
+
+
 def bus_calls_text(direction, ran, total) -> str:
     """A bus alert's counts in a few words, for a table cell or a chart title."""
     if direction == DIRECTION_BUS_INTERRUPTED:

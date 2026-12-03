@@ -3,6 +3,7 @@ import matplotlib.ticker as mtick
 import matplotlib.dates as mdates
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
+from matplotlib.lines import Line2D
 from matplotlib.ticker import FuncFormatter
 from typing import List, Optional, Tuple
 import numpy as np
@@ -14,7 +15,7 @@ import re
 
 from .detector_triage import LOST_RATIO
 from .focus_overview import BAND_COLOR, GREEN, LINE_COLOR, _centred, count_by_hour, day_time_ticks, measure, normal_range, walk_share, went_words
-from .preempt_cascade import DIRECTION_FALSE_CALLS, bus_calls_text
+from .preempt_cascade import BUS_INTERRUPTED, BUS_NORMAL, BUS_RAN_PREEMPT, DIRECTION_FALSE_CALLS, bus_calls_text, bus_marks
 
 warnings.filterwarnings('ignore', message='More than.*figures have been opened') # default is 20 and thats too low
 
@@ -930,7 +931,8 @@ def _problem_text(alert, lead_device, names) -> str:
 
 
 def _draw_preempt_group(group, calls, history, names, report_day, recent_days,
-                        chatter_seconds, stuck_limits, class_labels=None, count_label='Calls/day', usual_lengths=None):
+                        chatter_seconds, stuck_limits, class_labels=None, count_label='Calls/day', usual_lengths=None,
+                        span=None):
     series = group['series']
     lead = group['alerts'][0]
     lead_device = str(lead.DeviceId)
@@ -957,17 +959,20 @@ def _draw_preempt_group(group, calls, history, names, report_day, recent_days,
     ax_count = fig.add_axes([left / width, (bottom + dur_h + gap) / height, plot_w, count_h / height],
                             sharex=ax_dur)
 
+    # Whole days, never more than the alert's week (user, 2026-12-02): the last recent_days unless span says otherwise.
     end = report_day + pd.Timedelta(days=1)
-    start = history['Date'].min()
-    recent_start = end - pd.Timedelta(days=recent_days)
+    start = end - pd.Timedelta(days=recent_days)
+    if span is not None:
+        start, end = pd.Timestamp(span[0]).normalize(), pd.Timestamp(span[1]).normalize()
+    history = history[(history['Date'] >= start) & (history['Date'] < end)]
+    calls = calls[(calls['StartTime'] >= start) & (calls['StartTime'] < end)]
     for ax in (ax_count, ax_dur):
-        ax.axvspan(recent_start, end, color='#eef1f6', zorder=0, lw=0)
         ax.grid(True, color='#e6e6e6', lw=0.7, zorder=1)
         ax.set_axisbelow(True)
         ax.tick_params(labelsize=9, length=3)
         for side in ('top', 'right'):
             ax.spines[side].set_visible(False)
-    ax_count.tick_params(labelbottom=False)
+    ax_count.tick_params(which='both', labelbottom=False)
 
     # With class_labels ({Class: label}) each preempt is drawn once per class, so
     # one input's two kinds of call (bus calls that ran as preempts and normal
@@ -975,12 +980,8 @@ def _draw_preempt_group(group, calls, history, names, report_day, recent_days,
     drawn = [(d, p, None, '') for d, p in series]
     if class_labels:
         drawn = [(d, p, cls, f' {label}') for d, p in series for cls, label in class_labels.items()]
-    handles, durations = [], []
+    shown = []
     for i, (d, p, cls, suffix) in enumerate(drawn):
-        color = PREEMPT_COLORS[i % len(PREEMPT_COLORS)]
-        is_alert = (d, p) in alerting
-        # Every day the signal reported counts, zero where the preempt was quiet.
-        days = history.loc[history['DeviceId'] == d, 'Date'].drop_duplicates().sort_values()
         mine = history[(history['DeviceId'] == d) & (history['Preempt'] == p)]
         c = calls[(calls['DeviceId'] == d) & (calls['Preempt'] == p) & calls['IsValid']]
         if cls is not None:
@@ -988,6 +989,14 @@ def _draw_preempt_group(group, calls, history, names, report_day, recent_days,
             c = c[c['Class'] == cls] if 'Class' in c.columns else c.head(0)
             if mine.empty and c.empty:
                 continue
+        shown.append((i, d, p, suffix, mine, c))
+
+    handles, durations = [], []
+    for i, d, p, suffix, mine, c in shown:
+        color = PREEMPT_COLORS[i % len(PREEMPT_COLORS)]
+        is_alert = (d, p) in alerting
+        # Every day the signal reported counts, zero where the preempt was quiet.
+        days = history.loc[history['DeviceId'] == d, 'Date'].drop_duplicates().sort_values()
         counts = mine.groupby('Date')['Count'].sum()
         y = [int(counts.get(day, 0)) for day in days]
         label = f"{names.get(d, d).split('-')[0]} P{p}{suffix}"
@@ -1001,15 +1010,13 @@ def _draw_preempt_group(group, calls, history, names, report_day, recent_days,
     ax_count.set_ylabel(count_label, fontsize=9.5)
     ax_count.set_ylim(bottom=0)
     ax_count.yaxis.set_major_locator(mtick.MaxNLocator(integer=True, nbins=3))
-    ax_count.text(recent_start, 1.02, 'last 7 days', transform=ax_count.get_xaxis_transform(),
-                  color='#5b6b80', fontsize=8.5, va='bottom', ha='left')
 
     # Only the range of call lengths present, so the panel is not mostly empty.
     all_durations = pd.concat(durations).dropna() if durations else pd.Series(dtype=float)
     low = max(0.1, all_durations.min()) if not all_durations.empty else 1.0
     high = all_durations.max() if not all_durations.empty else 60.0
     low = 10 ** np.floor(np.log10(low * 0.9))
-    high = max(10 ** np.ceil(np.log10(high * 1.1)), 100.0)
+    high = max(10 ** np.ceil(np.log10(high * 1.1)), low * 100)
     ax_dur.set_yscale('log')
     ax_dur.set_ylim(low * 0.7, high * 1.4)
     ticks = [(v, t) for v, t in _DURATION_TICKS if low <= v <= high]
@@ -1027,8 +1034,13 @@ def _draw_preempt_group(group, calls, history, names, report_day, recent_days,
             ax_dur.axhline(limit, color='#888888', ls=style, lw=0.9, zorder=2)
             ax_dur.text(end, limit, f' {text}', color='#555555', fontsize=8.5, va='center', ha='left')
     ax_dur.set_xlim(start, end)
-    ax_dur.xaxis.set_major_locator(mdates.WeekdayLocator(byweekday=mdates.MO))
-    ax_dur.xaxis.set_major_formatter(mdates.DateFormatter('%b %d'))
+    # Grid lines at midnight, each day named under its middle.
+    ax_dur.xaxis.set_major_locator(mdates.DayLocator())
+    ax_dur.xaxis.set_major_formatter(mtick.NullFormatter())
+    ax_dur.xaxis.set_minor_locator(mdates.HourLocator(byhour=12))
+    ax_dur.xaxis.set_minor_formatter(mdates.DateFormatter('%a %b %d'))
+    for ax in (ax_count, ax_dur):
+        ax.tick_params(axis='x', which='minor', length=0, labelsize=9)
 
     # Title names the signal; the lines under it state the problem.
     x0 = left / width
@@ -1037,6 +1049,85 @@ def _draw_preempt_group(group, calls, history, names, report_day, recent_days,
     fig.legend(handles, [h.get_label() for h in handles], loc='lower left',
                bbox_to_anchor=(x0 - 0.01, (bottom + dur_h + gap + count_h + 0.1) / height),
                ncol=len(handles), frameon=False, fontsize=9, handlelength=1.5, columnspacing=1.2,
+               borderaxespad=0, borderpad=0)
+    return fig
+
+
+BUS_MARK_STYLE = {BUS_NORMAL: ('#8c8c8c', 'normal bus priority'), BUS_RAN_PREEMPT: ('#E41A1C', 'ran as preempt'),
+                  BUS_INTERRUPTED: ('#FF7F00', 'priority interrupted')}
+
+
+def _draw_bus_grid(group, calls, events, history, names, report_day, recent_days):
+    """A TSP alert's chart: one row per day of the alert's week, time of day across, one mark per bus (user, 2026-12-02),
+    so the buses that ran as preempts or had priority interrupted stand among the normal ones. A day the signal
+    reported with no bus says 'no buses'; a day it did not report says 'no data'."""
+    series = group['series']
+    lead = group['alerts'][0]
+    lead_device = str(lead.DeviceId)
+    end = report_day + pd.Timedelta(days=1)
+    days = pd.date_range(end - pd.Timedelta(days=recent_days), end - pd.Timedelta(days=1), freq='D')
+    marks = {s: bus_marks(calls, events, s[0], s[1], days[0], end) for s in series}
+
+    problems = [textwrap.shorten(_problem_text(a, lead_device, names), 100, placeholder=' ...') for a in group['alerts']]
+    if len(problems) > 2:
+        problems = problems[:1] + [f'and {len(problems) - 1} more alerts on this chart']
+
+    width, left, right = 7.2, 1.15, 0.3
+    row_h, panel_gap, bottom = 0.24, 0.3, 0.38
+    header = 0.34 + 0.22 * len(problems) + 0.36
+    labelled = len(series) > 1
+    panel_h = row_h * len(days)
+    height = header + len(series) * (panel_h + (0.22 if labelled else 0)) + (len(series) - 1) * panel_gap + bottom
+    fig = new_figure((width, height))
+
+    hours = pd.concat([(m['Time'] - m['Time'].dt.normalize()).dt.total_seconds() / 3600 for m in marks.values()])
+    x0 = min(6.0, np.floor(hours.min() - 0.5)) if not hours.empty else 6.0
+    x1 = max(20.0, np.ceil(hours.max() + 0.5)) if not hours.empty else 20.0
+    x0, x1 = max(x0, 0.0), min(x1, 24.0)
+    reported = set(history.loc[history['DeviceId'].isin({d for d, _ in series}), 'Date'].dt.normalize())
+
+    y_top = height - header
+    axes = []
+    for k, (d, p) in enumerate(series):
+        if labelled:
+            fig.text(left / width, (y_top - 0.04) / height, f"{names.get(d, d).split('-')[0]} P{p}", fontsize=9.5,
+                     fontweight='bold', va='top')
+            y_top -= 0.22
+        ax = fig.add_axes([left / width, (y_top - panel_h) / height, (width - left - right) / width, panel_h / height])
+        axes.append(ax)
+        y_top -= panel_h + panel_gap
+        m = marks[(d, p)]
+        m_day = m['Time'].dt.normalize()
+        for i, day in enumerate(days):
+            ax.axhline(i, color='#eeeeee', lw=0.8, zorder=0)
+            mine = m[m_day == day]
+            if mine.empty:
+                ax.text((x0 + x1) / 2, i, 'no buses' if day in reported else 'no data', color='#999999', fontsize=8.5,
+                        va='center', ha='center')
+                continue
+            for kind, (color, _) in BUS_MARK_STYLE.items():
+                at = mine[mine['Kind'] == kind]
+                ax.scatter((at['Time'] - day).dt.total_seconds() / 3600, [i] * len(at), color=color, marker='|', s=46,
+                           linewidths=2.6 if kind != BUS_NORMAL else 2.0, zorder=4 if kind != BUS_NORMAL else 3)
+        ax.set_ylim(len(days) - 0.5, -0.5)
+        ax.set_yticks(range(len(days)), [day.strftime('%a %b %d') for day in days], fontsize=9)
+        ax.set_xlim(x0, x1)
+        ticks = [h for h in range(0, 25, 2) if x0 <= h <= x1]
+        ax.set_xticks(ticks, [f'{h}:00' for h in ticks] if k == len(series) - 1 else [''] * len(ticks), fontsize=9)
+        ax.grid(True, axis='x', color='#e6e6e6', lw=0.7)
+        ax.set_axisbelow(True)
+        ax.tick_params(length=0)
+        for side in ('top', 'right', 'left'):
+            ax.spines[side].set_visible(False)
+
+    tx = left / width
+    fig.text(0.1 / width, 1 - 0.08 / height, names.get(lead_device, lead_device), fontsize=12, fontweight='bold', va='top')
+    fig.text(0.1 / width, 1 - 0.36 / height, '\n'.join(problems), fontsize=9.5, color='#333333', va='top', linespacing=1.45)
+    shown = {kind for m in marks.values() for kind in m['Kind']} | {BUS_NORMAL}
+    handles = [Line2D([], [], color=color, marker='|', ls='', ms=10, mew=2.6, label=label)
+               for kind, (color, label) in BUS_MARK_STYLE.items() if kind in shown]
+    fig.legend(handles=handles, loc='lower left', bbox_to_anchor=(tx - 0.01, (height - header + 0.06) / height),
+               ncol=len(handles), frameon=False, fontsize=9, handlelength=1.2, columnspacing=1.4,
                borderaxespad=0, borderpad=0)
     return fig
 
@@ -1057,6 +1148,7 @@ def create_preempt_plots(
     stuck_lines: bool = True,
     count_label: str = 'Calls/day',
     usual_lengths: Optional[tuple] = None,
+    bus_events: Optional['pd.DataFrame'] = None,
 ) -> List[Tuple['plt.Figure', str]]:
     """Charts for preempt alerts as (figure, region) tuples.
 
@@ -1067,7 +1159,8 @@ def create_preempt_plots(
     ``class_labels`` ({Class: legend words}) draws each preempt once per call
     class (history and calls then need Class); ``stuck_lines`` False leaves out
     the stuck-on limits; ``count_label`` names the count axis; ``usual_lengths``
-    (low, high seconds) shades where vehicle calls usually fall.
+    (low, high seconds) shades where vehicle calls usually fall. With ``bus_events`` (raw preempt events, for the TSP
+    check-ins) each chart is instead the week's buses by day and time of day (_draw_bus_grid).
     """
     if alerts_df is None or alerts_df.empty or signals_df is None or signals_df.empty:
         return []
@@ -1126,8 +1219,11 @@ def create_preempt_plots(
                     limits.append((stuck_seconds_ev, 'EV stuck'))
                 if preempts & rail:
                     limits.append((stuck_seconds_rail, 'rail stuck'))
-            fig = drawn[key] = _draw_preempt_group(group, calls, history, names, report_day, recent_days,
-                                                   chatter_seconds, limits, class_labels, count_label, usual_lengths)
+            if bus_events is not None:
+                fig = drawn[key] = _draw_bus_grid(group, calls, bus_events, history, names, report_day, recent_days)
+            else:
+                fig = drawn[key] = _draw_preempt_group(group, calls, history, names, report_day, recent_days,
+                                                       chatter_seconds, limits, class_labels, count_label, usual_lengths)
             figures.append((fig, region))
     return figures
 

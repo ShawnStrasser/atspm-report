@@ -63,7 +63,6 @@ from .preempt_cascade import (
     CLASS_TSP,
     BUS_DIRECTIONS,
     PREEMPT_SECTIONS,
-    PULSE_MAX_SECONDS,
     SECTION_EV,
     SECTION_TSP,
     TSP_CLASSES,
@@ -1345,9 +1344,11 @@ class ReportGenerator:
         # the duration checks. Each call is classed (emergency vehicle, TSP, bus
         # call that ran as a preempt, rail) by the shape of its episode and the
         # raw preempt events, and the daily counts are kept per class.
+        # The raw events also give the TSP charts their normal buses (check-ins).
+        self.preempt_events = _to_pandas(preempt_events) if not _is_empty(preempt_events) else None
         updated_preempt_calls = classify_preempt_calls(
             update_preempt_calls(preempt_calls_from_timeline(timeline), preempt_calls),
-            events=_to_pandas(preempt_events) if not _is_empty(preempt_events) else None,
+            events=self.preempt_events,
             rail_preempts=rail_numbers,
         )
         daily_preempts = summarize_daily_preempts(timeline, device_days=device_days)
@@ -2350,8 +2351,8 @@ class ReportGenerator:
             if section == SECTION_TSP:
                 days = preempt_episode_days(section_calls)
                 section_history = pd.concat([df for df in (presence, days) if not df.empty]) if not days.empty else presence
-                extra = dict(class_labels={CLASS_BUS_PREEMPT: 'ran as preempt', CLASS_TSP: 'no preempt'},
-                             chatter_seconds=PULSE_MAX_SECONDS, stuck_lines=False, count_label='Bus calls/day')
+                # Every bus of the week by day and time of day, normal buses (check-ins) included (user, 2026-12-02).
+                extra = dict(bus_events=self.preempt_events if self.preempt_events is not None else pd.DataFrame())
             elif not hist.empty:
                 section_history = pd.concat([presence, hist[(hist_sections == section) & (hist['Preempt'] != PRESENCE_PREEMPT)]])
             else:

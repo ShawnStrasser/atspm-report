@@ -22,7 +22,11 @@ from atspm_report.preempt_cascade import (
     SECTION_RAIL,
     SECTION_TSP,
     TSP_CLASSES,
+    BUS_INTERRUPTED,
+    BUS_NORMAL,
+    BUS_RAN_PREEMPT,
     build_bus_preempt_alerts,
+    bus_marks,
     build_preempt_duration_alerts,
     classify_preempt_calls,
 )
@@ -391,3 +395,21 @@ def test_false_calls_option_adds_the_alert_and_draws_its_chart():
     assert alerts['Direction'].tolist() == ['False Calls']
     text = ' '.join(_pdf_text(on['reports']['Region 1']).split())
     assert '21 of 21 calls in the last 7 days had the same duration, lasting about 5.2 s' in text
+
+
+def test_bus_marks_add_normal_buses_from_check_ins():
+    """Bus calls on the preempt input keep their class; check-ins away from them are normal buses, and the check-ins
+    that lead a bus call by a few seconds belong to it."""
+    t = pd.Timestamp('2026-11-27 07:16:30')
+    calls = pd.DataFrame({
+        'DeviceId': 'A', 'Preempt': 1, 'IsValid': True, 'Duration': 0.6,
+        'StartTime': [t, t + pd.Timedelta(seconds=2), t + pd.Timedelta(hours=1)],
+        'Class': [CLASS_BUS_PREEMPT, CLASS_BUS_PREEMPT, CLASS_TSP],
+    })
+    check_ins = [t - pd.Timedelta(seconds=10), t + pd.Timedelta(seconds=1), t + pd.Timedelta(hours=2),
+                 t + pd.Timedelta(hours=2, seconds=20), t + pd.Timedelta(hours=3)]
+    events = pd.DataFrame({'DeviceId': 'A', 'TimeStamp': check_ins, 'EventId': 112, 'Parameter': 1})
+    other_input = events.assign(Parameter=3, TimeStamp=t + pd.Timedelta(hours=4))
+    marks = bus_marks(calls, pd.concat([events, other_input]), 'A', 1, '2026-11-27', '2026-11-28')
+    assert marks['Kind'].tolist() == [BUS_RAN_PREEMPT, BUS_INTERRUPTED, BUS_NORMAL, BUS_NORMAL]
+    assert marks['Time'].iloc[2] == t + pd.Timedelta(hours=2)
