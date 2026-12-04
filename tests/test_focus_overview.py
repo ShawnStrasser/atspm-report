@@ -212,3 +212,32 @@ def test_a_preempt_row_with_no_calls_says_so_with_its_last_call():
               'rows': [('Preempt 1', [], 'no calls in these days (last call Wed 10/28)'), ('Preempt 2', [at('08:00')])]}]
     ax = create_focus_overview('Alpha', (DAY, END), ticks=ticks).axes[0]
     assert texts(ax) == ['no calls in these days (last call Wed 10/28)'] and len(ax.collections) == 1
+
+
+def test_a_one_day_axis_names_its_day_at_midnight():
+    """Every chart names a day 'Fri 11/6': a one-day axis at its first tick too, hours between, no labels touching."""
+    from atspm_report.focus_overview import day_time_ticks
+    from atspm_report.visualization import new_figure
+    figure = new_figure((7.2, 2.0))
+    ax = figure.add_axes([0.1, 0.2, 0.85, 0.7])
+    ax.set_xlim(DAY, END)
+    day_time_ticks(ax, DAY, END, 8.5)
+    figure.canvas.draw()
+    labels = [label for label in ax.get_xticklabels() if label.get_text()]
+    assert labels[0].get_text() == 'Fri 11/6' and all(':' in label.get_text() for label in labels[1:])
+    boxes = [label.get_window_extent() for label in labels]
+    assert all(a.x1 < b.x0 for a, b in zip(boxes, boxes[1:]))
+
+
+def test_a_long_axis_names_its_first_day_too():
+    """Days only, every few days: counted from the first day, not from the 1st of the month."""
+    import matplotlib.dates as mdates
+    from atspm_report.focus_overview import day_time_ticks
+    from atspm_report.visualization import new_figure
+    ax = new_figure((7.2, 3.0)).add_subplot(111)
+    start = pd.Timestamp('2026-11-07')
+    end = start + pd.Timedelta(days=23)
+    ax.set_xlim(start, end)
+    day_time_ticks(ax, start, end, 8)
+    assert mdates.num2date(ax.get_xticks()[0]).replace(tzinfo=None) == start
+    assert ax.xaxis.get_major_formatter()(ax.get_xticks()[0], 0) == 'Sat 11/7'

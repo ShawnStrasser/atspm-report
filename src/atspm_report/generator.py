@@ -88,6 +88,7 @@ from .atspm_detector_health import (
     FAULT_STATUSES as ATSPM_FAULT_STATUSES,
     PED as ATSPM_PED,
     VEHICLE as ATSPM_VEHICLE,
+    WHOLE_WINDOW_LABELS as ATSPM_WHOLE_WINDOW_LABELS,
     build_atspm_detector_health_alerts,
     detector_info as atspm_detector_info,
     findings_frame as atspm_findings_frame,
@@ -398,9 +399,73 @@ def _usual_by_hour(usual: Optional[pd.DataFrame], devices: list, start, end, sto
     return expected
 
 
+# Findings atspm-detector judges against the detector's phase mates: the grey line of their sparkline is what the mates' traffic
+# gives, not the detector's own history (a fault that has lasted is its own history). The others keep their own history.
+PHASE_MATE_LABELS = ('counts dropped', 'counts too high', 'busy at night', 'silent at night', 'misses vehicles at night',
+                     'no daily pattern')
+# The hours that set a detector's share of its phase mates' traffic: daytime, so a fault at night does not set it.
+PHASE_MATE_HOURS = (7, 19)
+
+
+def _phase_mate_expected(hourly: dict, alerts: list, info: Optional[pd.DataFrame], start, end, stop=None) -> dict:
+    """{(DeviceId, Detector): counts per hour from start to end} for each vehicle detector whose listed finding (its alert's
+    Label) is in PHASE_MATE_LABELS: its phase mates' counts summed (the other vehicle detectors of its signal and phase in
+    info, leaving out any with a listed fault), times the detector's own share of them over the PHASE_MATE_HOURS hours outside
+    its own timed fault periods. hourly: _hourly_actuations' counts; alerts: the alert tables (Status, DetectorType, Label,
+    Periods). A detector without mates, counts or such hours is left out (it keeps its usual line). An hour the mates sent
+    nothing stays empty, as do the hours from stop."""
+    if not hourly or info is None or info.empty or start is None:
+        return {}
+    frames = [frame for frame in alerts if frame is not None and not frame.empty
+              and {'Status', 'DetectorType', 'Detector', 'Label'} <= set(frame.columns)]
+    if not frames:
+        return {}
+    faults = pd.concat(frames, ignore_index=True)
+    faults = faults[faults['Status'].isin(ATSPM_FAULT_STATUSES) & (faults['DetectorType'] == ATSPM_VEHICLE)]
+    faults = faults.assign(DeviceId=faults['DeviceId'].astype(str), Detector=faults['Detector'].astype(int))
+    targets = faults[faults['Label'].isin(PHASE_MATE_LABELS)].drop_duplicates(['DeviceId', 'Detector'])
+    if targets.empty:
+        return {}
+    hours = pd.date_range(start, end, freq='h', inclusive='left')
+    counts = pd.DataFrame(list(hourly.values()), index=pd.MultiIndex.from_tuples(list(hourly), names=['DeviceId', 'Detector']),
+                          columns=hours, dtype=float)
+    vehicle = info[~info['Function'].astype(str).str.contains('ped', case=False, na=False)]
+    phase_of = vehicle.assign(DeviceId=vehicle['DeviceId'].astype(str), Detector=vehicle['Detector'].astype(int)).dropna(
+        subset=['Phase']).drop_duplicates(['DeviceId', 'Detector']).set_index(['DeviceId', 'Detector'])['Phase']
+    phases = phase_of.reindex(counts.index)
+    faulted = pd.MultiIndex.from_frame(faults[['DeviceId', 'Detector']])
+    healthy = phases.notna().to_numpy() & ~counts.index.isin(faulted)
+    mates = counts[healthy].groupby([counts.index.get_level_values('DeviceId')[healthy], phases[healthy].to_numpy()]).sum(
+        min_count=1)
+    daytime = (hours.hour >= PHASE_MATE_HOURS[0]) & (hours.hour < PHASE_MATE_HOURS[1])
+    expected = {}
+    periods_of = targets['Periods'] if 'Periods' in targets.columns else [None] * len(targets)
+    for device, detector, periods in zip(targets['DeviceId'], targets['Detector'], periods_of):
+        phase = phase_of.get((device, detector))
+        if pd.isna(phase) or (device, detector) not in counts.index or (device, phase) not in mates.index:
+            continue
+        own, theirs = counts.loc[(device, detector)].to_numpy(), mates.loc[(device, phase)].to_numpy()
+        judged = daytime & ~np.isnan(own) & ~np.isnan(theirs)
+        # Its own timed faults stay out of its share; a finding over the whole window has no time of its own.
+        for period in periods if isinstance(periods, (list, tuple, np.ndarray)) else []:
+            if period.get('what') in ATSPM_WHOLE_WINDOW_LABELS:
+                continue
+            a, z = pd.to_datetime(period.get('start'), errors='coerce'), pd.to_datetime(period.get('end'), errors='coerce')
+            if pd.notna(a) and pd.notna(z):
+                judged &= ~((hours < z) & (hours + pd.Timedelta(hours=1) > a))
+        total = theirs[judged].sum()
+        if total <= 0:
+            continue
+        line = theirs * (own[judged].sum() / total)
+        if stop is not None:
+            line[hours >= stop] = np.nan
+        expected[(device, int(detector))] = line.tolist()
+    return expected
+
+
 def _usual_range(usual: Optional[pd.DataFrame], devices: list, start, end) -> dict:
     """{(DeviceId, Detector): DataFrame (lo, hi) of each quarter hour from start to end}: the detector's usual range (detector_usual_counts'
-    Lo and Hi, its 10th and 90th percentile on earlier days of the same kind), for the fault charts. Empty without Lo / Hi."""
+    Lo and Hi, its 2nd and 98th percentile on earlier days of the same kind), for the fault charts. Empty without Lo / Hi."""
     if usual is None or usual.empty or not devices or not {'Lo', 'Hi'} <= set(usual.columns):
         return {}
     rows = usual[usual['DeviceId'].astype(str).isin(devices) & usual['Lo'].notna()].copy()
@@ -526,8 +591,8 @@ ALERT_CONFIG = {
 
 # A detector's usual count needs this many samples of a typical quarter hour before a sparkline shows it.
 USUAL_MIN_SAMPLES = 5
-# Days the max out tables' hourly sparklines cover: the days of the max out charts under them.
-MAXOUT_SPARKLINE_DAYS = 7
+# Days the max out tables' hourly sparklines cover: the most recent 3 (the max out charts under the tables keep their 7).
+MAXOUT_SPARKLINE_DAYS = 3
 
 # Safety-critical signal conflicts must be reported every time they are observed.
 UNSUPPRESSED_ALERT_TYPES = {'overlap_dual_indications'}
@@ -1822,6 +1887,10 @@ class ReportGenerator:
         atspm_detector_expected = _usual_by_hour(
             _to_pandas(detector_usual_counts) if not _is_empty(detector_usual_counts) else None,
             sorted({device for device, _ in atspm_detector_hourly}), *(atspm_window or (None, None)), stop=data_stopped_at)
+        # A count judged against its phase mates: the grey line is what their traffic gives.
+        atspm_detector_expected.update(_phase_mate_expected(
+            atspm_detector_hourly, [final_alerts.get(ATSPM_DETECTOR_HEALTH), ongoing_alerts.get(ATSPM_DETECTOR_HEALTH)],
+            atspm_info, *(atspm_window or (None, None)), stop=data_stopped_at))
 
         # Ped charts and sparklines read the presses and walks of the signals with a flagged or set-up button.
         ped_rows = [frame for frame in (final_alerts[ATSPM_DETECTOR_HEALTH], ongoing_alerts.get(ATSPM_DETECTOR_HEALTH))
@@ -1846,7 +1915,7 @@ class ReportGenerator:
         term_hourly, ped_cycles, maxout_hourly = None, None, None
         if overview_devices and not _is_empty(terminations):
             reach_end = atspm_window[1] if atspm_window is not None else today
-            # The max out sparklines cover the 7 days of the max out charts under their table.
+            # The max out sparklines cover the last MAXOUT_SPARKLINE_DAYS days; the max out charts are drawn apart, over their own days.
             maxout_start = reach_end - pd.Timedelta(days=MAXOUT_SPARKLINE_DAYS)
             reach_start = (min(atspm_window[0], maxout_start) if atspm_window is not None else reach_end - pd.Timedelta(days=1)) - pd.Timedelta(days=OVERVIEW_BASELINE_DAYS)
             term_hourly = hourly_terminations(terminations, overview_devices, reach_start, reach_end)

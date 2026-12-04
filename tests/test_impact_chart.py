@@ -89,7 +89,7 @@ def test_clock_alert_without_days_before_the_offset_has_no_chart():
     late = (worse_since['DeviceId'] == 'A') & (worse_since['hr'] >= '2026-11-07')
     worse_since.loc[late, 'dsum'] *= 2
     data = impact_data(since, ['B', 'C'], [], [], worse_since, SIGNALS)
-    assert data['bad_label'] == 'since 11/7' and data['good_label'] == 'before'
+    assert data['bad_label'] == 'since Sat 11/7' and data['good_label'] == 'before'
 
 
 # ---- the report with and without the measures --------------------------------------------------------------------------

@@ -1238,8 +1238,12 @@ def _clock_chart(alert, name):
     ax.set_ylabel("Minutes after nearby signals' call", fontsize=8)
     lo, hi = min(minutes + [0]), max(minutes + [0])
     ax.set_ylim(lo - 10, hi + 10)
-    import matplotlib.dates as mdates
-    ax.xaxis.set_major_formatter(mdates.DateFormatter('%m/%d'))
+    if times:   # whole days, each named as every chart names a day ('Wed 12/2')
+        from .focus_overview import day_time_ticks
+        start = pd.Timestamp(min(times)).normalize()
+        end = pd.Timestamp(max(times)).normalize() + pd.Timedelta(days=1)
+        ax.set_xlim(start, end)
+        day_time_ticks(ax, start, end, 8)
     _style(ax)
     # With no table beside it, the title says what was found: the alert's first clause ("clock is an hour fast since
     # the clock change on 11/1").
@@ -1486,10 +1490,13 @@ def _day_chart(day, coloured: list, parts: list, week: dict, number):
     handles, labels = ax.get_legend_handles_labels()
     legend = figure.legend(handles, labels, loc='upper left', bbox_to_anchor=(0.01, 0.925), ncol=2 if len(coloured) > 4 else 1,
                            frameon=False, fontsize=8, borderaxespad=0, labelspacing=0.3)
-    figure.suptitle(f"Cycle length by time of day, {day:%a} {day.month}/{day.day}", fontsize=10, y=0.98)
+    # The day goes under the time of day axis, not in the title (user, 2026-12-03).
+    from .focus_overview import day_label
+    ax.set_xlabel(day_label(day), fontsize=8)
+    figure.suptitle("Cycle length by time of day", fontsize=10, y=0.98)
     figure.canvas.draw()
     used = legend.get_window_extent().height / figure.get_window_extent().height
-    figure.subplots_adjust(left=0.11, right=0.97, bottom=0.1, top=max(0.35, 0.925 - used - 0.03))
+    figure.subplots_adjust(left=0.11, right=0.97, bottom=0.15, top=max(0.35, 0.925 - used - 0.03))
     return figure
 
 

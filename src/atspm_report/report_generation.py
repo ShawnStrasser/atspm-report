@@ -687,7 +687,7 @@ def _generate_pdf_report(
 ) -> Dict[str, BytesIO]:
     """Generate PDF reports for each region with the plots.
 
-    maxout_hourly: {(DeviceId, Phase): (max out share by hour, usual share by hour)} over the report's days, which makes the
+    maxout_hourly: {(DeviceId, Phase): (max out share by hour, usual share by hour)} over the last 3 days, which makes the
         max out tables' sparklines hourly with the usual share in grey (else the share by day).
 
     insight_alerts / insight_figures / ongoing_insight_figures: the Timing Insights (timing_insights) and their charts as
@@ -723,7 +723,8 @@ def _generate_pdf_report(
         preempt_alerts_df: Preempt frequency shift alerts after suppression
         atspm_detector_hourly: {(DeviceId, Detector): actuations per hour} for the sparkline of
             the detector health tables
-        atspm_detector_expected: {(DeviceId, Detector): usual actuations per hour}, a thin line behind the sparkline
+        atspm_detector_expected: {(DeviceId, Detector): usual actuations per hour, or for a count judged against its
+            phase mates what their traffic gives}, a thin line behind the sparkline
         atspm_ped_hourly: {(DeviceId, input): presses per hour}, the same for ped buttons
         table_row_limits: Table -> its own row limit instead of max_table_rows. Keys: 'detector_faults',
             'lane_closure', 'timing_plan', 'ped_faults', 'ped_setup', and 'ongoing' for every Ongoing table

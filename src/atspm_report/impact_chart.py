@@ -30,6 +30,7 @@ import numpy as np
 import pandas as pd
 
 from . import measure_inputs as mi
+from .focus_overview import day_label, days_label
 
 MIN_DAYS = 2
 MIN_HOURS = 3
@@ -108,7 +109,7 @@ def impact_data(alert, group: list, mismatched: list, matched: list, hourly: pd.
             return None
         bad = [d for d in mine_days if d >= since]
         good = [d for d in mine_days if d < since]
-        bad_label, good_label = f"since {since.month}/{since.day}", 'before'
+        bad_label, good_label = f"since {day_label(since)}", 'before'
     else:
         have = set(mine_days)
         bad = [d for d in _days(mismatched) if d in have]
@@ -205,6 +206,10 @@ def draw_impact_chart(alert, data: dict, names: dict):
             ax.spines[side].set_visible(False)
     axes[0].set_ylim(0, 100)
     axes[0].tick_params(labelbottom=False)
+    # The days the lines average, under the hour of day axis (never in the title).
+    days = sorted(set(data.get('bad_days') or []) | set(data.get('good_days') or []))
+    if days:
+        axes[1].set_xlabel(days_label(days[0], days[-1]), fontsize=8)
     title = figure.suptitle(f"{me} arrivals on green and delay per vehicle by hour", fontsize=10, y=0.985)
     # Legend above the plots, under the title: its own band at the top of the figure.
     legend = figure.legend(handles=handles, labels=[h.get_label() for h in handles], loc='upper center',

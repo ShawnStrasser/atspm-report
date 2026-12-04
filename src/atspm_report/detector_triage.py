@@ -164,8 +164,8 @@ def _clock_change(column: str) -> str:
 def usual_detector_counts(counts: TableLike, before=None) -> pd.DataFrame:
     """What the detectors usually count (DeviceId, Detector, weekend, clock, Total, Samples), for the traffic weights, from a table with
     TimeStamp, DeviceId, Detector, Total. Read over as many days as there are, so that one fault does not distort it. With `before`
-    (the start of the health window), Lo and Hi too: the 10th and 90th percentile of the quarter hour on the days before it (the
-    fault charts' usual range)."""
+    (the start of the health window), Lo and Hi too: the 2nd and 98th percentile of the quarter hour on the days before it (the
+    fault charts' normal range)."""
     if counts is None:
         return None
     con = duckdb.connect()
@@ -173,7 +173,7 @@ def usual_detector_counts(counts: TableLike, before=None) -> pd.DataFrame:
         con.register('counts', to_pandas(counts))
         extra, params = '', []
         if before is not None:
-            extra = ', quantile_cont(Total, 0.1) FILTER (TimeStamp < ?) AS Lo, quantile_cont(Total, 0.9) FILTER (TimeStamp < ?) AS Hi'
+            extra = ', quantile_cont(Total, 0.02) FILTER (TimeStamp < ?) AS Lo, quantile_cont(Total, 0.98) FILTER (TimeStamp < ?) AS Hi'
             params = [pd.Timestamp(before).to_pydatetime()] * 2
         return con.execute(f"""SELECT DeviceId::VARCHAR AS DeviceId, Detector::INT AS Detector, isodow(TimeStamp) >= 6 AS weekend,
                                       cast(TimeStamp AS TIME) AS clock, avg(Total) AS Total, count(*) AS Samples{extra}

@@ -63,6 +63,7 @@ import pandas as pd
 
 from . import measure_inputs
 from .duckdb_utils import columns as table_columns, is_relation, to_pandas
+from .focus_overview import days_label
 from .utils import log_message
 
 ALERT_TYPE = 'timing_insights'
@@ -530,6 +531,7 @@ TITLE_H = 0.62          # title and detail line
 PANEL_TITLE_H = 0.3     # room for the panels' own titles under the legend
 PANEL_H = 1.65          # one row of panels
 AXIS_H = 0.45           # x labels under a row
+DAYS_H = 0.25           # the judged days, under the bottom row
 
 
 def _style(ax, title: str, xlabel: str, ylabel: str):
@@ -599,10 +601,10 @@ def insight_chart(alert, name: str):
     bottleneck = check == BOTTLENECK
     rows = 2 if bottleneck else 1
     legends = 2 if bottleneck else 1
-    height = TITLE_H + legends * LEGEND_ROW + rows * (PANEL_TITLE_H + PANEL_H + AXIS_H)
+    height = TITLE_H + legends * LEGEND_ROW + rows * (PANEL_TITLE_H + PANEL_H + AXIS_H) + DAYS_H
     figure = new_figure((CHART_WIDTH, height), dpi=110)
     columns = 2 if bottleneck else len(panels)
-    grid = figure.add_gridspec(rows, columns, left=0.08, right=0.985, bottom=AXIS_H / height,
+    grid = figure.add_gridspec(rows, columns, left=0.08, right=0.985, bottom=(AXIS_H + DAYS_H) / height,
                                top=1 - (TITLE_H + legends * LEGEND_ROW + PANEL_TITLE_H) / height,
                                hspace=(AXIS_H + PANEL_TITLE_H) / PANEL_H, wspace=0.3)
     axes = [figure.add_subplot(grid[k // columns, k % columns]) for k in range(rows * columns)]
@@ -622,9 +624,11 @@ def insight_chart(alert, name: str):
 
     # the title and the alert's own words, as the detector charts have them
     figure.text(0.01, 1 - 0.08 / height, name + ('' if me is None else f"  ·  Ph{me}"), fontsize=11, fontweight='bold', va='top')
-    day = pd.Timestamp(alert['Date'])
-    figure.text(0.01, 1 - 0.34 / height, f"{alert['Detail']}  Weekdays to {day:%a} {day.month}/{day.day}.", fontsize=9.5,
-                color='#333333', va='top')
+    figure.text(0.01, 1 - 0.34 / height, alert['Detail'], fontsize=9.5, color='#333333', va='top')
+    # The judged days go under the hour of day axes, not in the title (user, 2026-12-03).
+    judged = judged_days(alert['Date'], int(alert['DaysJudged'])) if pd.notna(alert.get('DaysJudged')) else []
+    judged = judged or [pd.Timestamp(alert['Date'])]
+    figure.text(0.5, 0.06 / height, f"Weekdays {days_label(judged[-1], judged[0])}", fontsize=9.5, ha='center', va='bottom')
     blank = Line2D([], [], alpha=0)
     handles = [Line2D([0], [0], color=PHASE_COLOURS.get(p, '#999999'), lw=1.6 if me is None else (3.0 if p == me else 1.2),
                       alpha=1.0 if me is None or p == me else 0.8) for p in phases]

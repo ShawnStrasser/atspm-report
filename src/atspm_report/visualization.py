@@ -14,7 +14,8 @@ import textwrap
 import re
 
 from .detector_triage import LOST_RATIO
-from .focus_overview import BAND_COLOR, GREEN, LINE_COLOR, _centred, count_by_hour, day_time_ticks, measure, normal_range, walk_share, went_words
+from .focus_overview import (BAND_COLOR, GREEN, LINE_COLOR, _centred, count_by_hour, day_label, day_time_ticks, measure, normal_range,
+                             walk_share, went_words)
 from .preempt_cascade import BUS_INTERRUPTED, BUS_NORMAL, BUS_RAN_PREEMPT, DIRECTION_FALSE_CALLS, bus_calls_text, bus_marks
 
 warnings.filterwarnings('ignore', message='More than.*figures have been opened') # default is 20 and thats too low
@@ -110,30 +111,27 @@ def _rotate_x_labels(ax: 'plt.Axes', **kwargs) -> None:
 
 
 def _format_time_axis(ax: 'plt.Axes', timestamps: 'pd.Series') -> None:
-    """Format time axes consistently across daily, intraday, and multi-day charts."""
+    """Format time axes as every chart does: the day ('Wed 12/2') at midnight, hours ('03:00') between; days only when the
+    values are whole days."""
     valid_timestamps = pd.Series(pd.to_datetime(timestamps, errors='coerce')).dropna()
     if valid_timestamps.empty:
         ax.xaxis.set_major_formatter(mdates.DateFormatter('%H:%M'))
         ax.xaxis.set_major_locator(mdates.AutoDateLocator())
         return
 
-    normalized_timestamps = valid_timestamps.dt.normalize()
-    spans_multiple_days = normalized_timestamps.nunique() > 1
-    date_only_values = (valid_timestamps == normalized_timestamps).all()
-
-    if spans_multiple_days and date_only_values:
-        ax.xaxis.set_major_formatter(mdates.DateFormatter('%b-%d'))
-    elif spans_multiple_days:
-        def format_tick(value, position):
-            tick_datetime = mdates.num2date(value)
-            if tick_datetime.hour == 0 and tick_datetime.minute == 0 and tick_datetime.second == 0:
-                return tick_datetime.strftime('%b-%d')
-            return tick_datetime.strftime('%b-%d\n%H:%M')
-
-        ax.xaxis.set_major_formatter(FuncFormatter(format_tick))
+    if (valid_timestamps == valid_timestamps.dt.normalize()).all():
+        first, last = valid_timestamps.min(), valid_timestamps.max()
+        # Counted from the first day, so it is named (DayLocator counts from the 1st of the month).
+        days = pd.date_range(first, last, freq=f'{max(1, math.ceil(((last - first).days + 1) / 10))}D')
+        ax.xaxis.set_major_locator(mtick.FixedLocator(mdates.date2num(days.to_pydatetime())))
     else:
-        ax.xaxis.set_major_formatter(mdates.DateFormatter('%H:%M'))
-    ax.xaxis.set_major_locator(mdates.AutoDateLocator())
+        ax.xaxis.set_major_locator(mdates.AutoDateLocator())
+
+    def format_tick(value, position):
+        moment = mdates.num2date(value).replace(tzinfo=None)
+        return day_label(moment) if moment.hour == 0 and moment.minute == 0 else moment.strftime('%H:%M')
+
+    ax.xaxis.set_major_formatter(FuncFormatter(format_tick))
 
 
 def create_device_plots(df_daily: 'pd.DataFrame', signals_df: 'pd.DataFrame', num_figures: int, 
@@ -838,26 +836,12 @@ def create_phase_skip_plots(
 
             signal_label = device_row.get('Name') or device_id
             
-            title_timestamps = device_data['TimeStamp'].dropna().sort_values()
-            start_timestamp = title_timestamps.iloc[0]
-            end_timestamp = title_timestamps.iloc[-1]
-            is_multi_day = start_timestamp.normalize() != end_timestamp.normalize()
-            if is_multi_day:
-                date_str = (
-                    f"{start_timestamp.strftime('%Y-%m-%d')} to "
-                    f"{end_timestamp.strftime('%Y-%m-%d')}"
-                )
-                title_fontsize = 14
-            else:
-                date_str = start_timestamp.strftime('%Y-%m-%d')
-                title_fontsize = 16
-
-            # Title and labels with bold, same padding and font sizes
+            # Title and labels with bold, same padding and font sizes; the days are named on the time axis, not here.
             ax.set_title(
-                f"Max Phase Wait Time (15-minute bins)\n{signal_label} - {date_str}",
+                f"Max Phase Wait Time (15-minute bins)\n{signal_label}",
                 pad=_LEGEND_TITLE_PAD,
                 fontweight='bold',
-                fontsize=title_fontsize
+                fontsize=16
             )
             ax.set_ylabel("Max Phase Wait Time (s)", fontweight='bold', fontsize=14)
 
@@ -866,9 +850,11 @@ def create_phase_skip_plots(
             ax.grid(True, alpha=0.3, linestyle='--')
             ax.set_axisbelow(True)
 
-            _format_time_axis(ax, device_data['TimeStamp'])
             if span is not None:
                 ax.set_xlim(span[0], span[1])   # whole days
+                day_time_ticks(ax, span[0], span[1], 12)
+            else:
+                _format_time_axis(ax, device_data['TimeStamp'])
             _rotate_x_labels(ax, fontsize=12)
             ax.tick_params(axis='both', labelsize=12)
 
@@ -1025,22 +1011,19 @@ def _draw_preempt_group(group, calls, history, names, report_day, recent_days,
     ax_dur.yaxis.set_minor_locator(mtick.NullLocator())
     ax_dur.set_ylabel('Call length', fontsize=9.5)
     if usual_lengths:
-        # Where vehicle calls usually fall, so calls outside it stand out.
+        # Where vehicle calls normally fall (the middle 96 % of the network's calls), so calls outside it stand out; named on
+        # two lines to fit the right margin.
         usual_low, usual_high = usual_lengths
         ax_dur.axhspan(usual_low, usual_high, color='#dfeedd', zorder=0.5, lw=0)
-        ax_dur.text(end, (usual_low * usual_high) ** 0.5, ' usual', color='#3f7a3a', fontsize=8.5, va='center', ha='left')
+        ax_dur.text(end, (usual_low * usual_high) ** 0.5, ' normal\n range', color='#3f7a3a', fontsize=8.5, va='center',
+                    ha='left', linespacing=1.0)
     for limit, text, style in [(chatter_seconds, f'{chatter_seconds:g} s', '--')] + [(l, t, ':') for l, t in stuck_limits]:
         if low <= limit <= high:
             ax_dur.axhline(limit, color='#888888', ls=style, lw=0.9, zorder=2)
             ax_dur.text(end, limit, f' {text}', color='#555555', fontsize=8.5, va='center', ha='left')
     ax_dur.set_xlim(start, end)
-    # Grid lines at midnight, each day named under its middle.
-    ax_dur.xaxis.set_major_locator(mdates.DayLocator())
-    ax_dur.xaxis.set_major_formatter(mtick.NullFormatter())
-    ax_dur.xaxis.set_minor_locator(mdates.HourLocator(byhour=12))
-    ax_dur.xaxis.set_minor_formatter(mdates.DateFormatter('%a %b %d'))
-    for ax in (ax_count, ax_dur):
-        ax.tick_params(axis='x', which='minor', length=0, labelsize=9)
+    # Grid lines at midnight, each named as every chart names a day ('Wed 12/2').
+    day_time_ticks(ax_dur, start, end, 9)
 
     # Title names the signal; the lines under it state the problem.
     x0 = left / width
@@ -1110,7 +1093,7 @@ def _draw_bus_grid(group, calls, events, history, names, report_day, recent_days
                 ax.scatter((at['Time'] - day).dt.total_seconds() / 3600, [i] * len(at), color=color, marker='|', s=46,
                            linewidths=2.6 if kind != BUS_NORMAL else 2.0, zorder=4 if kind != BUS_NORMAL else 3)
         ax.set_ylim(len(days) - 0.5, -0.5)
-        ax.set_yticks(range(len(days)), [day.strftime('%a %b %d') for day in days], fontsize=9)
+        ax.set_yticks(range(len(days)), [day_label(day) for day in days], fontsize=9)
         ax.set_xlim(x0, x1)
         ticks = [h for h in range(0, 25, 2) if x0 <= h <= x1]
         ax.set_xticks(ticks, [f'{h}:00' for h in ticks] if k == len(series) - 1 else [''] * len(ticks), fontsize=9)
@@ -1361,8 +1344,6 @@ def create_atspm_detector_health_plots(alerts: 'pd.DataFrame', signals_df: 'pd.D
     names = signals.drop_duplicates('DeviceId').set_index('DeviceId')['Name']
     regions = list(signals['Region'].unique()) + ['All Regions']
 
-    one_day = window_end - window_start <= pd.Timedelta(days=1)
-
     figures = []
     # A phase's chart is the same in its region's report and in All Regions.
     drawn = {}
@@ -1480,7 +1461,7 @@ def create_atspm_detector_health_plots(alerts: 'pd.DataFrame', signals_df: 'pd.D
                     band = usual_range.get((device, number))
                     if band is not None and band['hi'].notna().any():
                         bands[number] = band
-            band_labels = {number: f'{item} {number} usual range' for number in bands}
+            band_labels = {number: f'{item} {number} normal range' for number in bands}
 
             # The legend goes above the plot, in as many rows as its labels need on the chart's width.
             legend_labels = ([other_label] if others else []) + list(line_labels.values()) + list(band_labels.values())
@@ -1638,9 +1619,7 @@ def create_atspm_detector_health_plots(alerts: 'pd.DataFrame', signals_df: 'pd.D
             for axis in (ax, strip) if ax_walks is None else (ax, ax_walks, strip):
                 for day in days:
                     axis.axvline(day, color='#999999', linewidth=0.8, zorder=1)
-            day_time_ticks(strip, window_start, window_end, 9.5)
-            if one_day:
-                strip.set_xlabel(window_start.strftime('%A %b %d'), fontsize=10)
+            day_time_ticks(strip, window_start, window_end, 9.5)   # names the day at midnight, a one-day window too
             ax.legend(loc='lower left', bbox_to_anchor=(0, 1), borderaxespad=0.2, fontsize=9, frameon=False,
                       ncol=math.ceil(len(legend_labels) / legend_rows))
             figures.append((fig, region))

@@ -345,7 +345,8 @@ def test_a_plan_alert_is_shown_as_its_group_map_and_a_chart_of_each_day_that_dif
     group = figures[0][0]
     assert group.map is not None and group.title == 'B-Main at 1'
     # the weekend shows B free against its group; Saturday is the same as Sunday and the weekdays show nothing
-    assert [chart._suptitle.get_text() for chart in group.charts] == ['Cycle length by time of day, Sun 11/15']
+    assert [chart._suptitle.get_text() for chart in group.charts] == ['Cycle length by time of day']
+    assert [chart.axes[0].get_xlabel() for chart in group.charts] == ['Sun 11/15']   # the day under the axis, not in the title
     assert not group.charts[0].axes[0].patches                              # nothing shaded: the lines tell it
 
 

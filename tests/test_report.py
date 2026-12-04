@@ -1134,12 +1134,11 @@ class TestPhaseSkipVisualization(unittest.TestCase):
         midnight_tick = formatter(mdates.date2num(pd.Timestamp("2026-02-02 00:00:00")), None)
         noon_tick = formatter(mdates.date2num(pd.Timestamp("2026-02-02 12:00:00")), None)
 
-        self.assertRegex(midnight_tick, r"[A-Za-z]{3}-\d{2}")
-        self.assertNotIn("00:00", midnight_tick)
-        self.assertRegex(noon_tick, r"[A-Za-z]{3}-\d{2}")
-        self.assertIn("12:00", noon_tick)
-        self.assertIn("2026-02-01 to 2026-02-03", axis.get_title())
-        self.assertEqual(axis.title.get_fontsize(), 14)
+        # Every chart names a day 'Mon 2/2' at midnight, hours between; the days are on the axis, not in the title.
+        self.assertEqual(midnight_tick, "Mon 2/2")
+        self.assertEqual(noon_tick, "12:00")
+        self.assertNotIn("2026", axis.get_title())
+        self.assertNotIn("2/1", axis.get_title())
 
     def test_phase_skip_chart_zooms_to_the_latest_skip_day_and_the_skips_of_its_week(self):
         # Two weeks of bins; skips on 11-03, 11-10 and 11-13. The chart spans the whole days 11-10 to 11-13: the
@@ -1153,7 +1152,8 @@ class TestPhaseSkipVisualization(unittest.TestCase):
         axis = create_phase_skip_plots(phase_waits, self.signals, self.rankings, 1, cycles)[0][0].axes[0]
         left, right = (mdates.num2date(x).replace(tzinfo=None) for x in axis.get_xlim())
         self.assertEqual((left, right), (pd.Timestamp("2026-11-10"), pd.Timestamp("2026-11-14")))
-        self.assertIn("2026-11-10 to 2026-11-13", axis.get_title())
+        self.assertNotIn("11/10", axis.get_title())
+        self.assertEqual(axis.xaxis.get_major_formatter()(mdates.date2num(pd.Timestamp("2026-11-10")), None), "Tue 11/10")
 
         # The only skip of its week: that one day.
         lone = phase_waits.assign(TotalSkips=stamps.isin(skip_at[1:2]).astype(int))
@@ -1170,8 +1170,7 @@ class TestPhaseSkipVisualization(unittest.TestCase):
         formatter = ax.xaxis.get_major_formatter()
         formatted_tick = formatter.format_data_short(mdates.date2num(pd.Timestamp("2026-02-02")))
 
-        self.assertRegex(formatted_tick, r"[A-Za-z]{3}-\d{2}")
-        self.assertNotIn("00:00", formatted_tick)
+        self.assertEqual(formatted_tick, "Mon 2/2")
 
 
 class TestDataSchemas(unittest.TestCase):

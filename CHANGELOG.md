@@ -13,6 +13,10 @@
 
 ### Changed
 
+- **One date style on every chart**: a day is "Wed 12/2" everywhere; time axes name the day at every midnight (a one-day chart too, so the Signal Focus overview now shows its date) with hours between, and charts by time of day name their days under the axis ("Weekdays Tue 11/24 – Wed 12/2"), never in the title.
+- **Normal range is the middle 96%** (2nd to 98th percentile) wherever one is drawn: Signal Focus panels and lane-closure greens (`focus_overview.NORMAL_SHARE` 0.96), the detector fault charts' band (now labelled "normal range") and the preempt call-length band.
+- **Max out table sparklines cover the last 3 days** instead of 7 (`MAXOUT_SPARKLINE_DAYS`); the max out charts under the table still show 7.
+- **Detector sparklines compare a count fault with its phase**: for counts dropped, counts too high, busy or silent at night, misses vehicles at night and no daily pattern, the grey line is what the detector's phase mates' traffic gives (their counts scaled by its daytime share of them) instead of its own history, which a lasting fault had become.
 - **Preempt charts show only the alert's week** (the last 7 days, each day named) instead of six weeks of history. The call-length axis now covers only the call lengths shown, without a fixed 100 s floor.
 - **Transit Signal Priority charts show every bus of the week** on a grid of days by time of day: normal bus priority (from the TSP check-ins), ran as preempt, and priority interrupted. A day with no bus says "no buses" (`preempt_cascade.bus_marks`).
 
@@ -20,7 +24,6 @@
 - **Intervals still open when the data ends count as invalid** (`generate(unmatched_events=)`, atspm's `unmatched_events`; `phase_conflict_processing.open_intervals`): a green, yellow or red of the report day with no end yet is invalid from its start to the end of the day, so an event lost just before midnight no longer makes a false overlap dual indication (08095, 2026-11-30 23:59:50).
 - **Detectors held ON together alert together**: a detector atspm-detector found held ON with the same start and end as an alerting detector alerts too, as bad (one common failure), even when its own minutes stay under the thresholds.
 - **Detectors held ON together**: where atspm-detector finds detectors held ON with the same start and end (one common failure), the detector health table and the Signal Focus line say so and name the others ("Det 7, 23 stuck on together with det 14 & 22 (same start and end: one common failure, check the cabinet first)"; `atspm_detector_health.common_failure_words`).
-- **Wider normal range on the Signal Focus overview**: the middle 90% of the earlier days (`focus_overview.NORMAL_SHARE` 0.9, was 0.8), so an ordinary hour rarely falls outside it.
 - **Phase skip charts zoom to the skips**: the latest day with a skip on an alerted phase, widened back (whole days, at most a week) only as far as the other skips of that week (`visualization.SKIP_ZOOM_MAX_DAYS`).
 - **Note where delay per vehicle tells the harm**: "Delay per vehicle shown when advance detection is available, otherwise phase wait is used." under the detector health tables (new and ongoing) and under a Signal Focus signal that tells it.
 - **Falling platoon ratio only in coordinated hours** (cycle length over 0, plan not 254 or 255, from `coordination_agg`; `trend_alerts(coordination=)`) and only from 2026-11-16, when atspm's platoon ratio changed (`measure_checks.PLATOON_FROM`); without coordination it judges nothing. The delay rise alert's "arrivals on green fell too" sentence follows the same rule.

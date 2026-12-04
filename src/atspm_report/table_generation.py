@@ -333,7 +333,8 @@ SPARKLINE_MARGIN = 0.1
 # The usual counts behind a health sparkline's actual ones: seen on white and on the grey bands, and no rival to the blue.
 SPARKLINE_EXPECTED_COLOR = '#808080'
 SPARKLINE_EXPECTED_WIDTH = 0.6
-SPARKLINE_EXPECTED_NOTE = "The grey line in a sparkline is the detector's usual count for that hour."
+SPARKLINE_EXPECTED_NOTE = ("The grey line in a sparkline is the detector's usual count for that hour; for a count compared "
+                           "with the other detectors of its phase, it is what their traffic gives.")
 MAXOUT_EXPECTED_NOTE = "The grey line in a sparkline is the phase's usual max out share for that hour."
 MAXOUT_HOURLY_HEADER = 'Hourly Max Out'
 

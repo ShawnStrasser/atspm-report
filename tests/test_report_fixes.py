@@ -308,3 +308,29 @@ def test_a_ped_stop_judged_against_its_own_weeks_says_why_it_is_not_a_quiet_day(
     window = ('no presses for 41 logged hours, Mon 11-09 12:00 to Wed 11-11 05:00; its own level expects ~33 (chance about '
               '1 in 2,000 allowing for clumps); last button event is an OFF, so not held on; no walks: quiet, or a dead button (inferred)')
     assert evidence_text('sudden stop', window) == 'none for 41 logged hours where ~33 expected; quiet, or a dead button'
+
+
+def test_a_count_judged_against_its_phase_gets_the_phase_mates_line():
+    """Busy at night: the grey line is the phase mates' counts times its daytime share of them (its stuck-on hour left out);
+    a mate with a fault of its own is no mate, and a stuck-on detector keeps its own history (not listed here)."""
+    from atspm_report.generator import _phase_mate_expected
+    start = pd.Timestamp('2026-12-01')
+    end = start + pd.Timedelta(days=1)
+    hours = pd.date_range(start, end, freq='h', inclusive='left')
+    mate = [10.0 if 7 <= h.hour < 19 else 1.0 for h in hours]
+    own = [5.0 if 7 <= h.hour < 19 else 8.0 for h in hours]
+    own[9] = 60.0                          # its stuck-on hour: left out of its share
+    own[3] = float('nan')                  # an hour it sent nothing
+    hourly = {('A', 1): own, ('A', 2): mate, ('A', 3): [50.0] * 24, ('A', 4): [99.0] * 24}
+    info = pd.DataFrame({'DeviceId': 'A', 'Detector': [1, 2, 3, 4], 'Phase': [2.0, 2.0, 2.0, 4.0],
+                         'Function': ['Count', 'Count', 'Advance', 'Count'], 'Lanes': 1.0})
+    alerts = pd.DataFrame({'DeviceId': 'A', 'DetectorType': 'Vehicle', 'Detector': [1, 3], 'Status': 'bad',
+                           'Label': ['busy at night', 'stuck on'],
+                           'Periods': [[{'start': '2026-12-01 00:00:00', 'end': '2026-12-02 00:00:00', 'what': 'busy at night'},
+                                        {'start': '2026-12-01 09:10:00', 'end': '2026-12-01 09:40:00', 'what': 'stuck on'}],
+                                       [{'start': '2026-12-01 00:00:00', 'end': '2026-12-02 00:00:00', 'what': 'stuck on'}]]})
+    expected = _phase_mate_expected(hourly, [alerts, None], info, start, end, stop=start + pd.Timedelta(hours=22))
+    assert set(expected) == {('A', 1)}
+    line = expected[('A', 1)]
+    assert line[8] == pytest.approx(5.0) and line[2] == pytest.approx(0.5)    # k = 5 / 10 from the daytime hours
+    assert pd.isna(line[22]) and pd.isna(line[23])                          # past the end of the data

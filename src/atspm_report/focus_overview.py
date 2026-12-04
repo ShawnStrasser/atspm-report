@@ -31,7 +31,8 @@ from .duckdb_utils import TableLike, run_sql
 from .health_story import HELD_LABELS, NO_TIMES, SILENT_LABELS
 
 BASELINE_DAYS = 21
-NORMAL_SHARE = 0.9
+# The middle 96 % (2nd to 98th percentile).
+NORMAL_SHARE = 0.96
 MIN_NORMAL_DAYS = 3
 # A day this many times further from the usual day than the median day is is left out of the normal range.
 UNUSUAL_DAY = 2.5
@@ -379,15 +380,16 @@ HOUR_LABEL_CHARS, DAY_LABEL_CHARS = 5, 9
 
 
 def day_time_ticks(ax, start, end, fontsize: float) -> None:
-    """Ticks and labels of a time axis over [start, end) that do not overlap at this font size on this axis's width."""
+    """Ticks and labels of a time axis over [start, end) that do not overlap at this font size on this axis's width: the day
+    ('Wed 12/2') at every midnight, the first included, and hours ('03:00') between."""
     start, end = pd.Timestamp(start), pd.Timestamp(end)
     one_day = end - start <= pd.Timedelta(days=1)
     width = ax.get_position().width * ax.get_figure().get_figwidth()
     per_hour = width / max((end - start) / pd.Timedelta(hours=1), 1.0)
     char = TICK_CHAR_EM * fontsize / 72
     hour_w, day_w = HOUR_LABEL_CHARS * char, DAY_LABEL_CHARS * char
-    if one_day:
-        step = next((h for h in (3, 6, 12) if h * per_hour >= hour_w + TICK_LABEL_GAP), 24)
+    if one_day:   # the midnight tick names the day, so the first gap holds half a day label and half an hour label
+        step = next((h for h in (3, 6, 12) if h * per_hour >= (day_w + hour_w) / 2 + TICK_LABEL_GAP), 24)
         ax.xaxis.set_major_locator(mdates.HourLocator(byhour=range(0, 24, step)))
     else:
         step = next((h for h in (6, 12) if h * per_hour >= (day_w + hour_w) / 2 + TICK_LABEL_GAP), None)
@@ -395,17 +397,29 @@ def day_time_ticks(ax, start, end, fontsize: float) -> None:
             ax.xaxis.set_major_locator(mdates.HourLocator(byhour=range(0, 24, step)))
         else:   # days only, every so many days when one a day does not fit
             every = next(k for k in range(1, 1000) if 24 * k * per_hour >= day_w + TICK_LABEL_GAP)
-            ax.xaxis.set_major_locator(mdates.DayLocator(interval=every))
+            # Counted from the first midnight, so the first day is named (DayLocator counts from the 1st of the month).
+            days = pd.date_range(start.ceil('D'), end, freq=f'{every}D')
+            ax.xaxis.set_major_locator(mtick.FixedLocator(mdates.date2num(days.to_pydatetime())))
 
     def tick(value, _):
         moment = mdates.num2date(value).replace(tzinfo=None)
         if moment >= end - pd.Timedelta(minutes=1):
             return ''
-        if one_day:
-            return moment.strftime('%H:%M')
-        return f"{moment:%a} {moment.month}/{moment.day}" if moment.hour == 0 else moment.strftime('%H:%M')
+        return day_label(moment) if moment.hour == 0 and moment.minute == 0 else moment.strftime('%H:%M')
 
     ax.xaxis.set_major_formatter(FuncFormatter(tick))
+
+
+def day_label(day) -> str:
+    """A day as every chart names it: 'Wed 12/2'."""
+    day = pd.Timestamp(day)
+    return f"{day:%a} {day.month}/{day.day}"
+
+
+def days_label(first, last) -> str:
+    """'Tue 11/24 – Wed 12/2', or one day_label when first and last are the same day."""
+    first, last = pd.Timestamp(first).normalize(), pd.Timestamp(last).normalize()
+    return day_label(first) if first == last else f"{day_label(first)} – {day_label(last)}"
 
 
 def _time_axis(ax, start, end, labels):

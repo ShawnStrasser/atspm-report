@@ -403,4 +403,4 @@ def test_usual_counts_give_the_usual_range_of_the_days_before_the_window():
     assert 'Lo' not in plain.columns
     usual = usual_detector_counts(counts, before='2026-11-05')
     row = usual.iloc[0]
-    assert row['Samples'] == 4 and row['Lo'] == pytest.approx(12.0) and row['Hi'] == pytest.approx(28.0)   # the fault day is left out
+    assert row['Samples'] == 4 and row['Lo'] == pytest.approx(10.4) and row['Hi'] == pytest.approx(29.6)   # the fault day is left out

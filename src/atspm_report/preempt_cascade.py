@@ -189,8 +189,8 @@ FALSE_CALLS_MAX_SEEN_SHARE = 0.3     # ...of which at most this share were seen 
 FALSE_CALLS_ALONE_MIN_PER_DAY = 1.5
 FALSE_CALLS_ALONE_MIN_SHARE = 0.8
 DIRECTION_FALSE_CALLS = 'False Calls'
-# Usual call lengths are this middle share of the network's calls.
-USUAL_LENGTH_QUANTILES = (0.05, 0.95)
+# The normal range of call lengths: the middle 96 % of the network's calls (2nd to 98th percentile).
+USUAL_LENGTH_QUANTILES = (0.02, 0.98)
 
 VERDICT_CONFIRMED = 'Confirmed'
 VERDICT_OVERRULED = 'Overruled'
