@@ -533,6 +533,32 @@ def report_window(report_date, past_alerts: pd.DataFrame = None, days: int = 3) 
     return start, end
 
 
+# An alert lasts to the end of the data when its last period ends this close to the end of its report day: the half hour
+# atspm-detector lets a signal's data fall short of its window's end.
+END_SLACK = pd.Timedelta(minutes=30)
+
+
+def lasts_to_end(row) -> bool:
+    """Whether an alert (a row: Date, the report day, and Periods) was still going on at the end of its report day, within
+    END_SLACK. One without periods or a date counts as still going on."""
+    periods = row.get('Periods')
+    ends = [pd.to_datetime(period.get('end'), errors='coerce') for period in periods] if isinstance(periods, (list, tuple)) else []
+    ends = [end for end in ends if pd.notna(end)]
+    date = pd.to_datetime(row.get('Date'), errors='coerce')
+    if not ends or pd.isna(date):
+        return True
+    day_end = (date.tz_localize(None) if date.tzinfo else date).normalize() + pd.Timedelta(days=1)
+    return max(ends) >= day_end - END_SLACK
+
+
+def still_going_on(alerts: pd.DataFrame) -> pd.DataFrame:
+    """The alerts still going on at the end of their report day (lasts_to_end): an Ongoing table lists only these (user,
+    2026-12-08: ongoing means still happening)."""
+    if alerts is None or alerts.empty or 'Periods' not in alerts.columns:
+        return alerts
+    return alerts[[lasts_to_end(row) for _, row in alerts.iterrows()]].reset_index(drop=True)
+
+
 def limit_to_window(alerts: pd.DataFrame, start, end) -> pd.DataFrame:
     """Keep each alert's periods that overlap [start, end); drop an alert whose periods all fall before the
     window (an earlier report showed them). An alert without periods is kept."""

@@ -706,3 +706,14 @@ def test_detectors_held_on_together_with_an_alerting_one_alert_with_it():
     # With no alerting detector among them, held ON together alone alerts nothing.
     weak = pd.DataFrame(rows).assign(Confidence=0.7)
     assert set(build_atspm_detector_health_alerts(weak, '2026-11-30')[0]['Detector']) == set()
+
+
+def test_ongoing_lists_only_faults_still_going_on_at_the_end_of_the_data():
+    # 11016 det 9 (2026-12-08): back on the report day until 9 am, then fine, listed as ongoing.
+    from atspm_report.atspm_detector_health import still_going_on
+    def alert(detector, end):
+        return {'DeviceId': 'A', 'Detector': detector, 'Date': pd.Timestamp('2026-12-07'),
+                'Periods': [{'start': '2026-12-07 01:00:00', 'end': end, 'what': 'silent'}]}
+    alerts = pd.DataFrame([alert(9, '2026-12-07 09:00:00'), alert(11, '2026-12-08 00:00:00'),
+                           alert(12, '2026-12-07 23:45:00'), {**alert(13, ''), 'Periods': []}])
+    assert still_going_on(alerts)['Detector'].tolist() == [11, 12, 13]

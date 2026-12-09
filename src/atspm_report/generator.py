@@ -93,6 +93,7 @@ from .atspm_detector_health import (
     detector_info as atspm_detector_info,
     findings_frame as atspm_findings_frame,
     limit_to_window as atspm_limit_to_window,
+    still_going_on as atspm_still_going_on,
     listed_alerts as atspm_listed_alerts,
     affects_operations as atspm_affects_operations,
     report_window as atspm_report_window,
@@ -1706,6 +1707,9 @@ class ReportGenerator:
         # History is written from both, never from the wider working frames.
         if self.config['include_ongoing_issues']:
             ongoing_alerts = dict(suppressed_alerts)
+            # Ongoing means still happening: a repeat detector or button fault that ended before the end of the data is filed
+            # (and told in Signal Focus as first reported then), not listed as ongoing.
+            ongoing_alerts[ATSPM_DETECTOR_HEALTH] = atspm_still_going_on(ongoing_alerts.get(ATSPM_DETECTOR_HEALTH))
             # A coordination alert stays on the Ongoing list only at high confidence; the others were told once.
             held = ongoing_alerts.get(COORDINATION)
             if held is not None and not held.empty and 'Confidence' in held.columns:
