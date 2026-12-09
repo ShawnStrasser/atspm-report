@@ -551,6 +551,68 @@ def lasts_to_end(row) -> bool:
     return max(ends) >= day_end - END_SLACK
 
 
+# A fixed fault this long marks a repair (see resolved); the findings that compare a detector's counts with other days.
+REPAIR_MIN_FAULT = pd.Timedelta(hours=24)
+COUNT_LABELS = ('counts dropped', 'misses vehicles at night', 'too-fast actuations', 'too many for the traffic', 'counts too high',
+                'spiky counts', 'busy at night', 'no daily pattern')
+
+
+def resolved(alerts: pd.DataFrame, data_end=None, signal_ends: pd.Series = None) -> pd.Series:
+    """True for each fault alert (Status bad or suspect) that was over before the end of its report day: one unbroken fault
+    over the health window (its periods merged into one stretch) that ended more than END_SLACK before the day's end, as a
+    detector that was fixed. A fault that came and went (more than one stretch) is not resolved: it may come back. Read
+    before the periods are cut to the report's days (limit_to_window), which would split a repeating fault's history.
+    data_end: when the signals' data stopped, if before the day's end: a fault running when the data stopped is not over.
+    signal_ends: each signal's (DeviceId index) last data time: a fault running when its own signal's data stopped is not
+    over either (five signals stopped at 14:45 on 12/8 with their detectors stuck on)."""
+    stop = pd.to_datetime(data_end, errors='coerce') if data_end is not None else pd.NaT
+    ends = pd.to_datetime(signal_ends, errors='coerce') if signal_ends is not None else pd.Series(dtype='datetime64[ns]')
+    ends.index = ends.index.astype(str)
+    if alerts is None or alerts.empty or 'Periods' not in alerts.columns:
+        return pd.Series(False, index=getattr(alerts, 'index', None), dtype=bool)
+
+    def stretches(row) -> list:
+        periods = row.get('Periods')
+        spans = sorted((pd.to_datetime(p.get('start'), errors='coerce'), pd.to_datetime(p.get('end'), errors='coerce'))
+                       for p in (periods if isinstance(periods, (list, tuple)) else []))
+        merged = []
+        for a, b in ((a, b) for a, b in spans if pd.notna(a) and pd.notna(b)):
+            if merged and a <= merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(b, merged[-1][1]))
+            else:
+                merged.append((a, b))
+        return merged
+
+    def counts_only(row) -> bool:
+        periods = row.get('Periods')
+        labels = {p.get('what') for p in (periods if isinstance(periods, (list, tuple)) else [])} or {row.get('Label')}
+        return row.get('Status') in FAULT_STATUSES and row.get('DetectorType') == VEHICLE and labels <= set(COUNT_LABELS)
+
+    # A count fault (counts too high or low, busy at night, no daily pattern) is never over by its period's end: the
+    # period also ends when the evening traffic gets too light to judge it (09007 Det 16 on 12/8 ended at 22:00 still
+    # counting 3x its usual). It drops out of later reports once the health check stops finding it.
+    def over(row) -> bool:
+        if row.get('Status') not in FAULT_STATUSES or lasts_to_end(row) or counts_only(row):
+            return False
+        merged = stretches(row)
+        own = ends.get(str(row.get('DeviceId')), pd.NaT)
+        return len(merged) == 1 and not any(pd.notna(t) and merged[0][1] >= t - END_SLACK for t in (stop, own))
+    done = pd.Series([over(row) for _, row in alerts.iterrows()], index=alerts.index, dtype=bool)
+
+    # After a fault of a day or more was fixed on the report day, the signal's count comparisons are judged against the
+    # days it was broken, so its detectors coming back to their old counts read as a fault: over too (01081 on 12/8). Only
+    # a fix on the report day: 03123 Det 1, erratic the day after a fix there, is its own fault.
+    def fixed_long(row) -> bool:
+        merged = stretches(row)
+        day = pd.to_datetime(row.get('Date'), errors='coerce')
+        return (bool(merged) and merged[0][1] - merged[0][0] >= REPAIR_MIN_FAULT
+                and pd.notna(day) and merged[0][1] >= day.normalize())
+    repaired = {str(row['DeviceId']) for idx, row in alerts[done].iterrows() if fixed_long(row)}
+    rebound = pd.Series([str(row['DeviceId']) in repaired and counts_only(row) for _, row in alerts.iterrows()],
+                        index=alerts.index, dtype=bool)
+    return done | rebound
+
+
 def still_going_on(alerts: pd.DataFrame) -> pd.DataFrame:
     """The alerts still going on at the end of their report day (lasts_to_end): an Ongoing table lists only these (user,
     2026-12-08: ongoing means still happening)."""

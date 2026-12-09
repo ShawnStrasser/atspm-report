@@ -581,6 +581,23 @@ def _change_days(report_day, check_days) -> tuple:
     return changes, min(changes) - pd.Timedelta(days=half + 7), pd.Timestamp(report_day).normalize() + pd.Timedelta(days=1)
 
 
+# A lasting change is still on (hide_resolved_issues) when the latest day of data is at least this share of the way from the
+# week before to the week after.
+STILL_SHARE = 0.5
+
+
+def _still_changed(found: pd.DataFrame, daily: pd.DataFrame, groups: list) -> pd.DataFrame:
+    """found without the changes that are over: those whose latest day of data (daily: groups, Date, v) is back nearer the
+    week before than the week after. A group with no later day than the week after keeps its change."""
+    if found.empty:
+        return found
+    latest = daily.sort_values('Date').groupby(groups, as_index=False).last()[groups + ['v']].rename(columns={'v': '_last'})
+    rows = found.merge(latest, on=groups, how='left')
+    step = rows['avg_after'] - rows['avg_before']
+    keep = rows['_last'].isna() | (step == 0) | ((rows['_last'] - rows['avg_before']) / step >= STILL_SHARE)
+    return rows[keep.to_numpy()].drop(columns=['_last']).reset_index(drop=True)
+
+
 def _lasting_changes(daily: pd.DataFrame, groups: list, changes: dict, threshold: float, worse) -> pd.DataFrame:
     """traffic_anomaly.changepoint on daily (groups, Date, v; holidays already out): the changes on the days of `changes`
     whose week after both on average and on its middle day is worse than the week before (worse(before, after) on the
@@ -611,7 +628,7 @@ def _lasting_changes(daily: pd.DataFrame, groups: list, changes: dict, threshold
 
 
 def split_failure_change_alerts(split_failures, report_day, faults: Optional[pd.DataFrame] = None,
-                                devices: Optional[list] = None, check_days: int = 1) -> pd.DataFrame:
+                                devices: Optional[list] = None, check_days: int = 1, still_on: bool = False) -> pd.DataFrame:
     """Phases whose share of failed cycles stepped up and stayed up (traffic_anomaly.changepoint on one value per phase
     and day): ALERT_COLUMNS, Date the judged day that tells it, Value the share in the week after the change and Usual
     the week before. A change on day D is told on D + _change_lag_days(). Each day's value leaves out the hours a stop-bar
@@ -647,6 +664,8 @@ def split_failure_change_alerts(split_failures, report_day, faults: Optional[pd.
         return _empty()
     found = _lasting_changes(daily, ['DeviceId', 'Phase'], changes, CHANGE_SCORE_THRESHOLD,
                              lambda before, after: after - before >= CHANGE_MIN_RISE)
+    if still_on:
+        found = _still_changed(found, daily, ['DeviceId', 'Phase'])
     if found.empty:
         return _empty()
     out = pd.DataFrame({
@@ -659,7 +678,7 @@ def split_failure_change_alerts(split_failures, report_day, faults: Optional[pd.
 
 
 def delay_change_alerts(approach_delay, arrival_on_green, report_day, faults: Optional[pd.DataFrame] = None,
-                        devices: Optional[list] = None, check_days: int = 1) -> pd.DataFrame:
+                        devices: Optional[list] = None, check_days: int = 1, still_on: bool = False) -> pd.DataFrame:
     """Phases whose delay per vehicle stepped up in a period of the day (DELAY_CHANGE_PERIODS) and stayed up, as
     split_failure_change_alerts: one value per phase, period and day (hours an advance zone of the phase faulted left
     out, the rest kept; the period counts with DELAY_CHANGE_MIN_VEHICLES and half its vehicles left), holidays out,
@@ -694,6 +713,8 @@ def delay_change_alerts(approach_delay, arrival_on_green, report_day, faults: Op
     daily = daily[~daily['Date'].dt.date.isin(off)]
     found = _lasting_changes(daily, ['DeviceId', 'Phase', 'Period'], changes, DELAY_CHANGE_SCORE_THRESHOLD,
                              lambda b, a: a - b >= DELAY_CHANGE_MIN_RISE_SECONDS and a - b >= DELAY_CHANGE_MIN_RISE_SHARE * b)
+    if still_on:
+        found = _still_changed(found, daily, ['DeviceId', 'Phase', 'Period'])
     if found.empty:
         return _empty()
     found = found.assign(rise=found['avg_after'] - found['avg_before'])
@@ -713,7 +734,7 @@ def delay_change_alerts(approach_delay, arrival_on_green, report_day, faults: Op
 
 
 def platoon_change_alerts(platoon_ratio, report_day, faults: Optional[pd.DataFrame] = None, coordination=None,
-                          devices: Optional[list] = None, check_days: int = 1) -> pd.DataFrame:
+                          devices: Optional[list] = None, check_days: int = 1, still_on: bool = False) -> pd.DataFrame:
     """Phases whose platoon ratio fell and stayed down, as split_failure_change_alerts: one value per phase and day from
     its coordinated hours only (coordination_agg; none without it) from PLATOON_FROM, hours an advance zone faulted left
     out, the day counting with PLATOON_CHANGE_MIN_HOURS such hours and PLATOON_CHANGE_MIN_ARRIVALS arrivals (a signal
@@ -751,6 +772,8 @@ def platoon_change_alerts(platoon_ratio, report_day, faults: Optional[pd.DataFra
     daily = daily[~daily['Date'].dt.date.isin(off) & daily['v'].notna()]
     found = _lasting_changes(daily, ['DeviceId', 'Phase'], changes, PLATOON_CHANGE_SCORE_THRESHOLD,
                              lambda b, a: b - a >= PLATOON_CHANGE_MIN_FALL)
+    if still_on:
+        found = _still_changed(found, daily, ['DeviceId', 'Phase'])
     if found.empty:
         return _empty()
     out = pd.DataFrame({

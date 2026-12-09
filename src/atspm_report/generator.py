@@ -94,6 +94,7 @@ from .atspm_detector_health import (
     findings_frame as atspm_findings_frame,
     limit_to_window as atspm_limit_to_window,
     still_going_on as atspm_still_going_on,
+    resolved as atspm_resolved,
     listed_alerts as atspm_listed_alerts,
     affects_operations as atspm_affects_operations,
     report_window as atspm_report_window,
@@ -799,6 +800,13 @@ class ReportGenerator:
             'suppress_repeated_alerts': True,
             'alert_suppression_days': 21,
             'include_ongoing_issues': False,
+            # Leave out detector and button faults already over at the end of the data (atspm_detector_health.resolved): not
+            # shown and not filed, so one that comes back is new. Not in a today-so-far run, which keeps what came and went
+            # (user, 2026-12-09: the report is for issues still going on). Held out until the user has seen a sample.
+            'hide_resolved_faults': False,
+            # A lasting change in delay per vehicle, split failures or platoon ratio is told only while the latest day of
+            # data is still nearer the new level (measure_checks._still_changed; user, 2026-12-09). Not in a today-so-far run.
+            'measure_changes_still_on': False,
             **MAXOUT_ALERT_DEFAULTS,
             **MAXOUT_DRAIN_DEFAULTS,
             'alert_retention_weeks': 104,
@@ -1511,6 +1519,13 @@ class ReportGenerator:
             if not atspm_alerts.empty:
                 atspm_window = atspm_report_window(atspm_alerts['Date'].max(),
                                                    past_alerts.get(ATSPM_DETECTOR_HEALTH))
+                if self.config['hide_resolved_faults'] and not today_so_far:
+                    # Judged on the whole health window, before it is cut to the report's days.
+                    signal_ends = query_table(has_data, "SELECT CAST(DeviceId AS VARCHAR) AS DeviceId, "
+                                              "max(TimeStamp) + INTERVAL 15 MINUTE AS t FROM raw GROUP BY ALL")
+                    over = atspm_resolved(atspm_alerts, data_stopped_at, signal_ends.set_index('DeviceId')['t'])
+                    log_message(f"Leaving out {int(over.sum())} detector and button faults already over", 1, verbosity)
+                    atspm_alerts = atspm_alerts[~over].reset_index(drop=True)
                 atspm_alerts = mark_open_periods(atspm_limit_to_window(atspm_alerts, *atspm_window), data_stopped_at)
             if self.config['detector_triage_enabled'] and not (
                     atspm_alerts.empty or _is_empty(terminations) or _is_empty(phase_wait) or _is_empty(has_data)):
@@ -1562,16 +1577,16 @@ class ReportGenerator:
             if self.config['split_failure_change_enabled'] and split_failures is not None:
                 log_message("Checking for lasting rises in split failures...", 1, verbosity)
                 new_alerts[SPLIT_FAIL_CHANGE] = split_failure_change_alerts(split_failures, report_day, measure_faults,
-                                                                            devices=measure_devices, check_days=check_days)
+                                                                            devices=measure_devices, check_days=check_days, still_on=self.config['measure_changes_still_on'] and not today_so_far)
             if self.config['delay_change_enabled'] and approach_delay is not None and arrival_on_green is not None:
                 log_message("Checking for lasting rises in delay per vehicle...", 1, verbosity)
                 new_alerts[DELAY_CHANGE] = delay_change_alerts(approach_delay, arrival_on_green, report_day, measure_faults,
-                                                               devices=measure_devices, check_days=check_days)
+                                                               devices=measure_devices, check_days=check_days, still_on=self.config['measure_changes_still_on'] and not today_so_far)
             if self.config['platoon_ratio_change_enabled'] and platoon_ratio is not None:
                 log_message("Checking for lasting falls in platoon ratio...", 1, verbosity)
                 new_alerts[PLATOON_CHANGE] = platoon_change_alerts(platoon_ratio, report_day, measure_faults,
                                                                    coordination=coordination_agg, devices=measure_devices,
-                                                                   check_days=check_days)
+                                                                   check_days=check_days, still_on=self.config['measure_changes_still_on'] and not today_so_far)
             if self.config[timing_insights.CONFIG_SWITCH] and split_failures is not None and not _is_empty(terminations):
                 log_message("Checking timing insights (green use by phase)...", 1, verbosity)
                 # the measure faults with the count zones too (Downstream Bottleneck reads them)

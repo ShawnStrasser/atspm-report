@@ -35,7 +35,7 @@ def test_focus_line_names_the_measure_phase_values_and_day():
     row = pd.Series(alert('A', 4, 25.0, 10.0))
     assert ms.focus_line(mc.DELAY_RISE, row) == 'Delay per vehicle on phase 4 rose from 10 s to 25 s on Wed 11/18'
     assert ms.focus_line(mc.SPLIT_FAIL_CHANGE, pd.Series(alert('A', 2, 0.3, 0.1))) == \
-        'Split failures on phase 2 rose from 10 % to 30 % since Wed 11/18'
+        'Split failures on phase 2 rose from 10 % to 30 % since Mon 11/9'  # the change day: the alert's date less _change_lag_days()
 
 
 def test_measure_changes_alone_never_bring_a_signal_to_signal_focus():

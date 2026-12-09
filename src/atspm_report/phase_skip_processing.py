@@ -113,16 +113,16 @@ def _extract_cycle_length(coordination_agg: Optional[TableLike]) -> pd.DataFrame
     if 'ActualCycleLength' not in columns(coordination_agg):
         return _empty(COORDINATION_COLUMNS)
 
-    # A cycle length of zero means the signal was running free. The skip test does
-    # not go blind there - it falls back to the assumed cycle length - so neither
-    # should the chart. Dropping those bins made the trace disappear exactly where
-    # a reader most needs to know what threshold was being applied.
-    return run_sql("""
+    # A programmed cycle of zero (CycleLength) means the signal was running free: there is no cycle to draw, and the
+    # line breaks (user, 2026-12-09). atspm before 2026-12-09 carried the last coordinated actual cycle through free
+    # running (2B085 on 12-08 showed 88 s all morning), so ActualCycleLength alone cannot tell.
+    free = "CycleLength = 0" if 'CycleLength' in columns(coordination_agg) else "FALSE"
+    return run_sql(f"""
         SELECT
             CAST(DeviceId AS VARCHAR) AS DeviceId,
             CAST(TimeStamp AS TIMESTAMP) AS TimeStamp,
-            CAST(ActualCycleLength AS DOUBLE) AS CycleLength,
-            ActualCycleLength <= 0 AS IsAssumed
+            CASE WHEN {free} THEN NULL ELSE CAST(ActualCycleLength AS DOUBLE) END AS CycleLength,
+            {free} OR ActualCycleLength <= 0 AS IsAssumed
         FROM t
         ORDER BY 1, 2
     """, t=coordination_agg)

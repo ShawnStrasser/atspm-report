@@ -97,5 +97,8 @@ def focus_line(alert_type: str, row) -> str:
     if pd.notna(date):
         date = date.tz_localize(None) if date.tzinfo else date
         when = 'since' if str(alert_type).endswith('change') else 'to' if str(alert_type).endswith('trend') else 'on'
+        if when == 'since':
+            # A lasting change is told _change_lag_days() after the day it began; 'since' names that day.
+            date = date - pd.Timedelta(days=measure_checks._change_lag_days())
         text += f" {'in the days ' if when == 'to' else ''}{when} {_day(date)}"
     return text
