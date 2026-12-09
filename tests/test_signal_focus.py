@@ -261,6 +261,20 @@ def test_ongoing_does_not_count_but_is_told_once_selected():
     assert table_of(row)['Max outs'] == ['Ongoing since 10/12: Ph2 reached 64% on 11/3'] and row['HasOngoing']
 
 
+def test_a_held_fault_is_ongoing_only_while_it_lasts_to_the_end_of_the_data():
+    # 11016 det 9 (2026-12-08): reported 11/26, back on the report day until 9 am, read as ongoing.
+    day = pd.Timestamp(DAY).normalize()
+    since = pd.Timestamp('2026-10-26')
+
+    def told(end):
+        periods = [{'start': f"{day:%Y-%m-%d} 01:00:00", 'end': f"{end:%Y-%m-%d %H:%M:%S}", 'what': 'stuck on'}]
+        problems, _ = problems_of(held=dict(atspm_detector_health=[health('A', 9, Periods=periods, OngoingSince=since)]))
+        return problems['Lines'].iloc[0][0]['text']
+    assert told(day + pd.Timedelta(hours=9)).startswith('First reported 10/26: Det 9')
+    assert told(day + pd.Timedelta(days=1)).startswith('Ongoing since 10/26: Det 9')
+    assert told(day + pd.Timedelta(hours=23, minutes=45)).startswith('Ongoing since 10/26: ')
+
+
 def test_a_held_fault_is_listed_but_scores_no_link():
     problems, _ = problems_of(held=dict(atspm_detector_health=[health('A', 5)]), maxout=[maxout('A', 2)], general_phase_conflicts=[conflict('A')])
     row = problems.set_index('Category').loc['Max outs']
@@ -625,6 +639,6 @@ def test_detectors_held_on_together_are_told_as_one_common_failure():
               '(same start and end: a common failure)')
     assert held_together_with([reason]) == [14, 22, 23]
     rows = pd.DataFrame({'Detector': [7, 23], 'Reason': [reason, reason.replace('det 7:', 'det 23:').replace('22, 23', '7, 22')]})
-    assert _together(rows) == ' together with det 14 & 22 (same start and end: one common failure, check the cabinet first)'
+    assert _together(rows) == ' together with det 14 & 22 (same start and end: one common failure)'
     assert common_failure_words(['det 7: Stuck on: held ON 1 time'], [7]) == ''
     assert common_failure_words([reason], [7, 14, 22, 23]).startswith(' together (same start and end')

@@ -109,6 +109,9 @@ EXACT_CONFLICTS = 2
 # chart: their charts would all show the same thing.
 DOWN_LABELS = ('stuck on', 'stuck on (together)', 'count zone held ON', 'silent')
 ALL_DOWN_MINUTES = 30
+# A repeat fault is ongoing when its last period ends this close to the end of the report day: the half hour atspm-detector lets a
+# signal's data fall short of its window's end.
+END_SLACK = pd.Timedelta(minutes=30)
 # What backs a line: a chart of this kind, or None for no chart.
 CHART_DETECTOR, CHART_MAX_OUT, CHART_WAIT, CHART_GREEN, CHART_SKIPS, CHART_PREEMPT, CHART_PED, CHART_MISSING = (
     'detector', 'max out', 'wait', 'green', 'skips', 'preempt', 'ped', 'missing')
@@ -139,10 +142,34 @@ def _numbers(values) -> str:
     return ', '.join(str(number) for number in sorted({int(value) for value in values}))
 
 
+def _still_on(rows) -> bool:
+    """Whether every row's problem lasted to the end of the data. A row with periods (a detector or button fault, whose Date
+    is the report day) did when its last period ends within END_SLACK of the end of that day; a row without them (the
+    other checks, judged on the day they happened) always did."""
+    if 'Periods' not in rows:
+        return True
+    for _, row in rows.iterrows():
+        periods = row.get('Periods')
+        ends = [pd.to_datetime(period.get('end'), errors='coerce') for period in periods] if isinstance(periods, (list, tuple)) else []
+        ends = [end for end in ends if pd.notna(end)]
+        date = pd.to_datetime(row.get('Date'), errors='coerce')
+        if not ends or pd.isna(date):
+            continue
+        day_end = (date.tz_localize(None) if date.tzinfo else date).normalize() + pd.Timedelta(days=1)
+        if max(ends) < day_end - END_SLACK:
+            return False
+    return True
+
+
 def _ongoing_prefix(rows) -> str:
+    """'Ongoing since 11/26: ' for a line whose rows were all reported before and still go on at the end of the data,
+    'First reported 11/26: ' when they were reported before but ended (user, 2026-12-08: 11016 det 9 read as ongoing a day
+    after it recovered); '' for a line with anything new."""
     if rows is None or '_held' not in rows or not rows['_held'].all():
         return ''
     since = pd.to_datetime(rows[ONGOING_SINCE_COLUMN], errors='coerce').min() if ONGOING_SINCE_COLUMN in rows else pd.NaT
+    if not _still_on(rows):
+        return f"First reported {_date(since)}: " if pd.notna(since) else 'Reported before: '
     return f"Ongoing since {_date(since)}: " if pd.notna(since) else 'Ongoing: '
 
 

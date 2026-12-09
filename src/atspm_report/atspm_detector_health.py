@@ -285,7 +285,7 @@ def running_totals(history: pd.DataFrame, report_date) -> pd.DataFrame:
 # atspm-detector's words for detectors held ON with the same start and end (one common failure, its rule): "together
 # with det 14, 22, 23 (same start and end: a common failure)" in the detector's Reason.
 _HELD_TOGETHER = re.compile(r'together with det ([0-9, ]+) \(same start and end')
-COMMON_FAILURE_WORDS = 'same start and end: one common failure, check the cabinet first'
+COMMON_FAILURE_WORDS = 'same start and end: one common failure'
 
 
 def held_together_with(reasons) -> list:
@@ -298,7 +298,7 @@ def held_together_with(reasons) -> list:
 
 
 def common_failure_words(reasons, own) -> str:
-    """' together with det 14 & 22 (same start and end: one common failure, check the cabinet first)' for detectors
+    """' together with det 14 & 22 (same start and end: one common failure)' for detectors
     atspm-detector found held ON together, naming those not among `own`; '' when it found none (user, 2026-12-01)."""
     mates = held_together_with(reasons)
     if not mates:
