@@ -27,6 +27,8 @@ import numpy as np
 import pandas as pd
 
 from .alarm_processing import ALARM_EVENT_CLASSES, ALARM_HISTORY_DAYS, FLASH_EVENT_IDS
+from .atspm_detector_health import PED, VEHICLE
+from . import dead_detectors
 from . import controller_event_checks, coordination_holding
 from .detector_triage import usual_detector_counts
 from .preempt_processing import PREEMPT_HISTORY_DAYS
@@ -69,6 +71,10 @@ USUAL_COUNT_DAYS = 21
 # Raw events that class preempt calls: preempt input on/off, preempt entry, TSP check-in; and a ped button press.
 PREEMPT_EVENT_IDS = (102, 104, 105, 112)
 PED_PRESS_EVENT_ID = 90
+# carry_dead_detectors: a detector's last count is looked for over this many days before the health window (one dead
+# longer than that is not carried), and its phase's normal days are read from dead_detectors.NORMAL_DAYS before it.
+DEAD_DETECTOR_LOOKBACK_DAYS = 90
+JUDGED_COLUMNS = ['DeviceId', 'DetectorType', 'Detector']
 
 
 def _midnight(day) -> datetime:
@@ -169,7 +175,8 @@ def load_inputs(con, report_date, *, signals: pd.DataFrame, config: Optional[dic
              'GROUP BY ALL HAVING COUNT(*) * 15 >= ? ORDER BY Date, DeviceId', [history_start, report_end, DEVICE_DAY_MIN_MINUTES],
         timezone)
     if not today_so_far:    # its days are atspm-detector's whole-day checks
-        data.update(_detector_health_inputs(con, t, report_end, detector_health_days, detector_config, timezone))
+        data.update(_detector_health_inputs(con, t, report_end, detector_health_days, detector_config, timezone,
+                                            carry_dead=bool(settings.get('carry_dead_detectors'))))
     for name, query in {
         'split_failures': f'SELECT TimeStamp, DeviceId, Phase, Split_Failure, Cycles, Green_Time, Green_Occupancy, Red_Occupancy FROM "{t["split_failures"]}"',
         'arrival_on_green': f'SELECT TimeStamp, DeviceId, Phase, Total_Actuations, Percent_AOG FROM "{t["platoon_ratio"]}"',
@@ -213,9 +220,10 @@ def _controller_events(con, table, settings, report_day, report_end, end):
         return None
 
 
-def _detector_health_inputs(con, t, report_end, days, detector_config, timezone) -> Dict[str, Any]:
+def _detector_health_inputs(con, t, report_end, days, detector_config, timezone, carry_dead: bool = False) -> Dict[str, Any]:
     """The newest whole-day check of each signal that covers the report day (its findings as atspm-detector's health()
-    returns them), and the counts its charts and triage read. No check covering the report day leaves the detector
+    returns them), the detectors and buttons it judged (atspm_detector_status, see _judged), and the counts its charts and
+    triage read; with carry_dead, dead_detector_inputs too. No check covering the report day leaves the detector
     sections out (no input), rather than reading as a clean run that would lower the running totals."""
     report_day = report_end - timedelta(days=1)
     out: Dict[str, Any] = {}
@@ -254,7 +262,67 @@ def _detector_health_inputs(con, t, report_end, days, detector_config, timezone)
     ''', [window_start, report_end, *ids], timezone)
     if detector_config is not None and not detector_config.empty:
         out['atspm_detector_config'] = detector_config[detector_config['DeviceId'].astype(int).isin(ids)]
+    out['atspm_detector_status'] = _judged(out.get('detector_counts'), out.get('ped_press_counts'))
+    if carry_dead:
+        out['dead_detector_inputs'] = _dead_detector_inputs(con, t, ids, window_start, report_end, out['atspm_detector_status'],
+                                                            out.get('atspm_detector_config'), timezone)
     return {key: value for key, value in out.items() if value is not None}
+
+
+def _judged(counts, presses) -> pd.DataFrame:
+    """The detectors and buttons atspm-detector's whole-day check judged (the keys of its status table, which atspm does
+    not store): it judges a detector with events in its window (health_duckdb's dets step) and a button with presses
+    there (ped_health_duckdb), so those of the same days' counts that counted something, and the buttons pressed."""
+    parts = [frame.loc[frame['Total'] > 0, ['DeviceId', 'Detector']].drop_duplicates().assign(DetectorType=kind)
+             for frame, kind in ((counts, VEHICLE), (presses, PED)) if frame is not None and not frame.empty]
+    if not parts:
+        return pd.DataFrame({'DeviceId': pd.Series(dtype=object), 'DetectorType': pd.Series(dtype=object),
+                             'Detector': pd.Series(dtype='int64')})
+    return pd.concat(parts, ignore_index=True)[JUDGED_COLUMNS].astype({'Detector': 'int64'})
+
+
+def _dead_detector_inputs(con, t, ids, window_start, report_end, judged, detector_config, timezone) -> Dict[str, pd.DataFrame]:
+    """generate()'s dead_detector_inputs: each vehicle detector's last count (LastCount: the end of its last 15-minute
+    bin with a count) over the DEAD_DETECTOR_LOOKBACK_DAYS before the health window, for those the check did not judge
+    (no count since before the window) and, given detector_config, that are configured; and the terminations and
+    has_data of their signals from dead_detectors.NORMAL_DAYS before the earliest of those counts to the report day's
+    end. Empty frames when there is none."""
+    out = {'last_counts': pd.DataFrame({'DeviceId': pd.Series(dtype=object), 'Detector': pd.Series(dtype='int64'),
+                                        'LastCount': pd.Series(dtype='datetime64[ns]')}),
+           'terminations': pd.DataFrame({'TimeStamp': pd.Series(dtype='datetime64[ns]'), 'DeviceId': pd.Series(dtype=object),
+                                         'Phase': pd.Series(dtype='int64'), 'PerformanceMeasure': pd.Series(dtype=object),
+                                         'Total': pd.Series(dtype='float64')}),
+           'has_data': pd.DataFrame({'TimeStamp': pd.Series(dtype='datetime64[ns]'), 'DeviceId': pd.Series(dtype=object)})}
+    marks = ', '.join('?' * len(ids))
+    last = _frame(con, f'SELECT DeviceId, Detector, max(TimeStamp) + INTERVAL 15 MINUTE AS LastCount FROM "{t["actuations"]}" '
+                       f'WHERE TimeStamp >= ? AND TimeStamp < ? AND Total > 0 AND DeviceId IN ({marks}) GROUP BY ALL',
+                  [window_start - timedelta(days=DEAD_DETECTOR_LOOKBACK_DAYS), window_start, *ids], timezone)
+    if last is None:
+        return out
+    last = last.assign(DeviceId=last['DeviceId'].astype(str), Detector=last['Detector'].astype('int64'),
+                       LastCount=pd.to_datetime(last['LastCount']))
+    seen = judged.loc[judged['DetectorType'] == VEHICLE, ['DeviceId', 'Detector']].astype({'DeviceId': str, 'Detector': 'int64'})
+    last = last.merge(seen.drop_duplicates().assign(_judged=True), on=['DeviceId', 'Detector'], how='left')
+    last = last[last['_judged'].isna()].drop(columns='_judged')
+    if detector_config is not None and not detector_config.empty:
+        configured = detector_config[['DeviceId', 'Detector']].astype({'DeviceId': str, 'Detector': 'int64'}).drop_duplicates()
+        last = last.merge(configured, on=['DeviceId', 'Detector'])
+    if last.empty:
+        return out
+    out['last_counts'] = last.reset_index(drop=True)
+    devices = sorted({int(d) for d in last['DeviceId']})
+    marks = ', '.join('?' * len(devices))
+    start = last['LastCount'].min().normalize() - timedelta(days=dead_detectors.NORMAL_DAYS)
+    terminations = _frame(con, f'SELECT TimeStamp, DeviceId, Phase, PerformanceMeasure, Total FROM "{t["terminations"]}" '
+                               f'WHERE TimeStamp >= ? AND TimeStamp < ? AND DeviceId IN ({marks})',
+                          [start, report_end, *devices], timezone)
+    has_data = _frame(con, f'SELECT TimeStamp, DeviceId FROM "{t["has_data"]}" WHERE TimeStamp >= ? AND TimeStamp < ? '
+                           f'AND DeviceId IN ({marks})', [start, report_end, *devices], timezone)
+    if terminations is not None:
+        out['terminations'] = terminations
+    if has_data is not None:
+        out['has_data'] = has_data
+    return out
 
 
 # ---------------------------------------------------------------------------

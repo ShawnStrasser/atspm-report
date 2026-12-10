@@ -89,3 +89,69 @@ def test_split_failures_are_read_with_their_green_time():
     inputs = connection.load_inputs(con, report_day, signals=signals, config=CONFIG)
     rows = inputs['split_failures'].df()
     assert 'Green_Time' in rows.columns and rows['Green_Time'].tolist() == [32.5]
+
+
+def _dead_detector_database():
+    """Signal 7, 11/1-12/7: detector 5 (phase 2) counts until 12/1 02:15 and then nothing; from then phase 2 runs to its
+    max every cycle (it gapped out before). Detector 6 (phase 4) counts throughout. atspm-detector's whole-day checks at
+    12/3 (detector 5 silent since 12/1: a finding) and at 12/8 (detector 5 not judged: no events in its window)."""
+    con = duckdb.connect()
+    last = pd.Timestamp('2026-12-01 02:15')
+    bins = pd.date_range('2026-11-01', '2026-12-08', freq='15min', inclusive='left')
+    has_data = pd.DataFrame({'TimeStamp': bins, 'DeviceId': 7})
+    dead = bins >= last
+    terminations = pd.concat([
+        pd.DataFrame({'TimeStamp': bins, 'DeviceId': 7, 'Phase': 2, 'PerformanceMeasure': 'GapOut', 'Total': (~dead) * 3}),
+        pd.DataFrame({'TimeStamp': bins, 'DeviceId': 7, 'Phase': 2, 'PerformanceMeasure': 'MaxOut', 'Total': dead * 3}),
+        pd.DataFrame({'TimeStamp': bins, 'DeviceId': 7, 'Phase': 4, 'PerformanceMeasure': 'GapOut', 'Total': 3})])
+    actuations = pd.concat([pd.DataFrame({'TimeStamp': bins[~dead], 'DeviceId': 7, 'Detector': 5, 'Total': 10}),
+                            pd.DataFrame({'TimeStamp': bins, 'DeviceId': 7, 'Detector': 6, 'Total': 10})])
+    findings = pd.DataFrame([
+        {'TimeStamp': pd.Timestamp('2026-12-03'), 'DeviceId': 7, 'DetectorType': 'Vehicle', 'Detector': 5, 'Start': last,
+         'End': pd.Timestamp('2026-12-03'), 'Label': 'silent', 'Confidence': 1.0, 'Detail': 'no actuations'},
+        {'TimeStamp': pd.Timestamp('2026-12-08'), 'DeviceId': 7, 'DetectorType': 'Vehicle', 'Detector': None, 'Start': None,
+         'End': None, 'Label': None, 'Confidence': None, 'Detail': None}])
+    findings['Detector'] = findings['Detector'].astype('Int64')
+    for name, frame in {'has_data': has_data, 'terminations': terminations, 'actuations': actuations,
+                        'detector_health_findings': findings}.items():
+        con.register('f', frame)
+        con.execute(f'CREATE TABLE "{name}" AS SELECT * FROM f')
+        con.unregister('f')
+    signals = pd.DataFrame({'DeviceId': [7], 'Name': ['Main & 1st'], 'Region': ['North']})
+    detectors = pd.DataFrame({'DeviceId': [7, 7], 'Detector': [5, 6], 'phase': [2, 4], 'function': ['Presence', 'Presence'],
+                              'lanes': [1, 1]})
+    return con, signals, detectors
+
+
+def test_a_dead_detector_whose_phase_runs_to_its_max_keeps_alerting():
+    # user, 2026-12-10: a detector that died stays a fault while its phase is on max recall, also after atspm-detector
+    # stops judging it (no events in its 3-day window)
+    con, signals, detectors = _dead_detector_database()
+    config = {**CONFIG, 'carry_dead_detectors': True, 'hide_resolved_faults': True}
+    first = connection.run(con, pd.Timestamp('2026-12-02').date(), signals=signals, config=config, detector_config=detectors)
+    alerted = first['alerts']['atspm_detector_health']
+    assert list(alerted.loc[alerted['Issue'] == 'fault', 'Detector']) == [5]
+
+    inputs = connection.load_inputs(con, pd.Timestamp('2026-12-07').date(), signals=signals, config=config,
+                                    detector_config=detectors)
+    judged = inputs['atspm_detector_status']
+    assert list(zip(judged['DetectorType'], judged['Detector'])) == [('Vehicle', 6)]      # detector 5 had no events
+    dead = inputs['dead_detector_inputs']
+    assert list(dead['last_counts']['Detector']) == [5]
+    assert dead['last_counts']['LastCount'].iloc[0] == pd.Timestamp('2026-12-01 02:15')
+    assert pd.to_datetime(dead['terminations']['TimeStamp']).min() <= pd.Timestamp('2026-11-17')   # 14 days before it died
+
+    def detector_lines(run_config):
+        connection.run(con, pd.Timestamp('2026-12-07').date(), signals=signals, config=run_config, detector_config=detectors,
+                       save=False)
+        rows = con.execute("SELECT Lines FROM atspm_report.signal_problems WHERE ReportDate = '2026-12-07' "
+                           "AND Category = 'Detectors'").df()
+        return ' '.join(rows['Lines'])
+
+    # filed on 12/2, so told as ongoing: its silence runs from its last count to the end of the data
+    assert 'Ongoing since 12/2: Det 5 silent (166 h, Tue 12/1 02:15 to Tue 12/8 00:00)' in detector_lines(config)
+    # without the switch it is not carried (and the inputs for it are not read)
+    plain = {**config, 'carry_dead_detectors': False}
+    assert 'dead_detector_inputs' not in connection.load_inputs(con, pd.Timestamp('2026-12-07').date(), signals=signals,
+                                                                config=plain, detector_config=detectors)
+    assert 'Det 5' not in detector_lines(plain)
