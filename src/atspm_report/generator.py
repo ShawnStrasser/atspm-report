@@ -800,9 +800,9 @@ class ReportGenerator:
             'suppress_repeated_alerts': True,
             'alert_suppression_days': 21,
             'include_ongoing_issues': False,
-            # Leave out detector and button faults already over at the end of the data (atspm_detector_health.resolved): not
-            # shown and not filed, so one that comes back is new. Not in a today-so-far run, which keeps what came and went
-            # (user, 2026-12-09: the report is for issues still going on). Held out until the user has seen a sample.
+            # Leave out a detector fault that happened once and whose counts since it ended are back to usual
+            # (atspm_detector_health.resolved): not shown and not filed, so one that comes back is new. Not in a today-so-far
+            # run, which keeps what came and went (user, 2026-12-09: the report is for issues still going on).
             'hide_resolved_faults': False,
             # A lasting change in delay per vehicle, split failures or platoon ratio is told only while the latest day of
             # data is still nearer the new level (measure_checks._still_changed; user, 2026-12-09). Not in a today-so-far run.
@@ -1523,8 +1523,9 @@ class ReportGenerator:
                     # Judged on the whole health window, before it is cut to the report's days.
                     signal_ends = query_table(has_data, "SELECT CAST(DeviceId AS VARCHAR) AS DeviceId, "
                                               "max(TimeStamp) + INTERVAL 15 MINUTE AS t FROM raw GROUP BY ALL")
-                    over = atspm_resolved(atspm_alerts, data_stopped_at, signal_ends.set_index('DeviceId')['t'])
-                    log_message(f"Leaving out {int(over.sum())} detector and button faults already over", 1, verbosity)
+                    over = atspm_resolved(atspm_alerts, _to_pandas(detector_counts), _to_pandas(detector_usual_counts),
+                                          signal_ends.set_index('DeviceId')['t'])
+                    log_message(f"Leaving out {int(over.sum())} detector faults whose counts are back to usual", 1, verbosity)
                     atspm_alerts = atspm_alerts[~over].reset_index(drop=True)
                 atspm_alerts = mark_open_periods(atspm_limit_to_window(atspm_alerts, *atspm_window), data_stopped_at)
             if self.config['detector_triage_enabled'] and not (
