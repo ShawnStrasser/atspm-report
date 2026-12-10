@@ -776,8 +776,9 @@ class ReportGenerator:
               table's count zones for Downstream Bottleneck. Default: False
             - long_cycle_check_enabled (bool): Timing Insights' Cycle Longer than Demand, one row per signal: a
               coordinated cycle of 90 s or more while every side phase (not 2 or 6) gaps out on 80 % or more of its
-              greens, the side phases wait 45 s or more on average and phases 2 and 6 have no split failures, 2 hours
-              a day on 3 of the last six weekdays. Needs split_failures, terminations, phase_wait and coordination_agg.
+              greens, the side phases wait 45 s or more on average and phases 2 and 6 have split failures on under 2 % of
+              cycles, 2 hours a day on 3 of the last six weekdays. Needs split_failures (with Green_Time),
+              terminations, phase_wait and coordination_agg.
               Runs without timing_insights_enabled. Default: False
             - poor_progression_check_enabled (bool): Timing Insights' Poor Progression: phase 2 or 6 with a platoon
               ratio of 0.85 or under in coordinated hours (200+ arrivals an hour, the other of the two not at 1.15 or

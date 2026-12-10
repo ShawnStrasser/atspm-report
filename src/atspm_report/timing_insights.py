@@ -117,7 +117,7 @@ NOTES = {
     BOTTLENECK: 'Phases that are getting backed up by a downstream bottleneck. They are wasting green time by giving it to '
                 'vehicles that have nowhere to go.',
     LONG_CYCLE: 'Coordinated signals whose side phases gap out on most cycles yet wait long for green, while the '
-                'coordinated phases have no split failures.',
+                'coordinated phases have split failures on under 2 % of cycles.',
     PROGRESSION: 'Coordinated phases whose traffic arrives on red more than at random (platoon ratio 0.85 or under; '
                  '1.0 is random arrivals).',
 }
@@ -323,7 +323,8 @@ def build_insight_alerts(split_failures, terminations, report_day, signals: Opti
                          checks=GREEN_USE_CHECKS) -> pd.DataFrame:
     """The Timing Insights of the report day: ALERT_COLUMNS, one row per signal, phase and check (Phase 0 for the
     SIGNAL_CHECKS, about the whole signal). checks: which to run (default GREEN_USE_CHECKS). Empty, quietly, without
-    a report day or the tables a check needs: split_failures and terminations for all but Poor Progression, phase_wait
+    a report day or the tables a check needs: split_failures (with Green_Time, else ValueError) and terminations for all but
+    Poor Progression, phase_wait
     and coordination_agg too for Cycle Longer than Demand, platoon_ratio and coordination_agg (with Pattern) for Poor
     Progression. detectors: detector_info() rows (DeviceId, Detector, Phase, Function, Lanes), for the count zones of
     Downstream Bottleneck, which also needs actuations."""
@@ -504,7 +505,7 @@ def _long_cycle(con, waits: pd.DataFrame, has_pattern: bool) -> tuple:
     con.execute(f"""CREATE TEMP TABLE ch AS
         SELECT CAST(DeviceId AS VARCHAR) AS DeviceId, CAST(TimeStamp AS DATE) AS day, hour(TimeStamp) AS hr,
                min(coalesce(CycleLength, 0)) AS cyc_min, mode(CycleLength) AS cyc,
-               bool_and(coalesce(coalesce(CycleLength, 0) > 0{free_pattern}, FALSE)) AS coord
+               bool_and(coalesce(coalesce(CycleLength, 0) > 0{free_pattern}, FALSE)) AND count(*) >= 4 AS coord
         FROM co_in GROUP BY ALL""")
     skips = "coalesce(TotalSkips, 0) = 0" if 'TotalSkips' in waits.columns else "TRUE"
     con.execute(f"""CREATE TEMP TABLE wh AS

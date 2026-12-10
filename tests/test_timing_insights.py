@@ -396,3 +396,17 @@ def test_switches_are_off_by_default_and_run_on_their_own():
     on = ReportGenerator({**config, 'poor_progression_check_enabled': True}).generate(signals=SIGNALS, report_date=PR_DAY,
                                                                                       **inputs)
     assert found(on['alerts'][ti.ALERT_TYPE], ti.PROGRESSION) == [2]
+
+
+def test_long_cycle_in_a_full_report_with_the_other_tables():
+    from atspm_report import ReportGenerator
+    inputs = tables(long_cycle)
+    inputs.pop('actuations')
+    inputs['phase_wait'] = waits()
+    stamps = inputs['split_failures']['TimeStamp'].drop_duplicates()
+    inputs['has_data'] = pd.DataFrame({'TimeStamp': stamps, 'DeviceId': DEVICE})
+    config = {'verbosity': 0, 'signal_focus_signals': 0, ti.CONFIG_SWITCH: True, 'long_cycle_check_enabled': True}
+    result = ReportGenerator(config).generate(signals=SIGNALS, report_date=REPORT_DAY, **inputs)
+    alerts = result['alerts'][ti.ALERT_TYPE]
+    assert list(alerts.loc[alerts['Check'] == ti.LONG_CYCLE, 'Phase']) == [0]
+    assert result['reports']
