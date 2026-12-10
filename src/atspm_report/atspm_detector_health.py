@@ -559,12 +559,45 @@ LOW_LABELS = ('silent', 'counts dropped', 'silent at night', 'misses vehicles at
               'count zone held ON')
 HIGH_LABELS = ('counts too high', 'busy at night', 'too-fast actuations', 'too many for the traffic', 'spiky counts')
 FIXED_LOW, FIXED_HIGH, FIXED_MIN_USUAL = 0.6, 1.6, 10.0
+# A detector with bad or suspect minutes on RECUR_MIN_DAYS or more days of the RECUR_DAYS before the health window (not the
+# run of days its fault ran on straight into the window) keeps coming back: never over (user, 2026-12-09).
+RECUR_DAYS, RECUR_MIN_DAYS = 21, 2
 
 
-def resolved(alerts: pd.DataFrame, counts: pd.DataFrame, usual: pd.DataFrame, signal_ends: pd.Series) -> pd.Series:
+def recurring(minutes: pd.DataFrame, window_start, leading: set) -> set:
+    """{(DeviceId, Detector)} with fault minutes (minutes: atspm_detector_minutes, DeviceId, Detector, Date, BadMinutes,
+    SuspectMinutes) on RECUR_MIN_DAYS or more days of the RECUR_DAYS before window_start. For a detector in leading (its fault
+    started before the window), the days back from the window with fault minutes or no row (no data) are that same fault."""
+    if minutes is None or minutes.empty:
+        return set()
+    start = pd.Timestamp(window_start).normalize()
+    m = minutes.assign(DeviceId=minutes['DeviceId'].astype(str), Detector=minutes['Detector'].astype(int),
+                       Date=pd.to_datetime(minutes['Date']).dt.normalize())
+    m = m[(m['Date'] < start) & (m['Date'] >= start - pd.Timedelta(days=RECUR_DAYS))]
+    m = m.assign(fault=m['BadMinutes'].fillna(0) + m['SuspectMinutes'].fillna(0) > 0)
+    out = set()
+    for key, g in m.groupby(['DeviceId', 'Detector']):
+        days = dict(zip(g['Date'], g['fault']))
+        own = set()
+        if key in leading:
+            day = start - pd.Timedelta(days=1)
+            while day >= start - pd.Timedelta(days=RECUR_DAYS) and days.get(day, True):
+                own.add(day)
+                day -= pd.Timedelta(days=1)
+        if sum(1 for day, bad in days.items() if bad and day not in own) >= RECUR_MIN_DAYS:
+            out.add(key)
+    return out
+
+
+
+
+def resolved(alerts: pd.DataFrame, counts: pd.DataFrame, usual: pd.DataFrame, signal_ends: pd.Series,
+             minutes: pd.DataFrame = None, window_start=None) -> pd.Series:
     """True for each vehicle fault alert (Status bad or suspect) that is over: its periods over the health window are one
     unbroken stretch (one that came and went may come back), it ended more than END_SLACK before its own signal's data
-    did, and the detector's counts from its end to that data end are back to usual (LOW_LABELS / HIGH_LABELS, FIXED_*).
+    did, the detector's counts from its end to that data end are back to usual (LOW_LABELS / HIGH_LABELS, FIXED_*), and it
+    is not a detector whose faults keep coming back (recurring, from minutes: atspm_detector_minutes before the window;
+    window_start: the health window's first day, else the earliest period start of the alerts).
     A fault with a label of neither kind (no daily pattern, lane closure...) is never over here; nor is a ped button's.
     Read before the periods are cut to the report's days (limit_to_window).
     counts: DeviceId, Detector, TimeStamp, Total (15-minute counts). usual: DeviceId, Detector, weekend, clock, Total (the
@@ -580,6 +613,11 @@ def resolved(alerts: pd.DataFrame, counts: pd.DataFrame, usual: pd.DataFrame, si
                          clock=usual['clock'].astype(str))
     usual_of = {key: dict(zip(zip(g['weekend'], g['clock']), g['Total'])) for key, g in usual.groupby(['DeviceId', 'Detector'])}
     counts_of = {key: g for key, g in counts.groupby(['DeviceId', 'Detector'])}
+    starts = [pd.to_datetime(p.get('start')) for ps in alerts['Periods'] if isinstance(ps, (list, tuple)) for p in ps]
+    window_start = pd.Timestamp(window_start).normalize() if window_start is not None else min(starts).normalize() if starts else None
+    leading = {(str(r['DeviceId']), int(r['Detector'])) for _, r in alerts.iterrows() if isinstance(r['Periods'], (list, tuple))
+               and r['Periods'] and min(pd.to_datetime(p.get('start')) for p in r['Periods']) <= window_start}
+    again = recurring(minutes, window_start, leading) if window_start is not None else set()
 
     for idx, row in alerts.iterrows():
         periods = row.get('Periods') if isinstance(row.get('Periods'), (list, tuple)) else []
@@ -596,7 +634,7 @@ def resolved(alerts: pd.DataFrame, counts: pd.DataFrame, usual: pd.DataFrame, si
             merged_end = max(merged_end, b)
         device, detector = str(row['DeviceId']), int(row['Detector'])
         data_end = ends.get(device, pd.NaT)
-        if merged_end is None or pd.isna(data_end) or merged_end >= data_end - END_SLACK:
+        if (device, detector) in again or merged_end is None or pd.isna(data_end) or merged_end >= data_end - END_SLACK:
             continue
         mine = counts_of.get((device, detector))
         bins = pd.date_range(pd.Timestamp(merged_end).ceil('15min'), data_end, freq='15min', inclusive='left')

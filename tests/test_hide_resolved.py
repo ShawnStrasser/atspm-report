@@ -75,3 +75,23 @@ def test_a_fault_running_when_its_signal_stopped_sending_data_is_not_over():
 def test_ped_buttons_and_labels_counts_cannot_judge_are_never_over():
     rows = [row(2, [(at(-30), at(10), 'silent')], kind='Ped'), row(3, [(at(-30), at(10), 'no daily pattern')])]
     assert judge(rows, [counts(2, 5), counts(3, 5)], [usual(2, 5), usual(3, 5)]) == [False, False]
+
+
+def minutes(detector, days, device='A'):
+    return pd.DataFrame({'DeviceId': device, 'Detector': detector, 'Date': [pd.Timestamp(d) for d in days],
+                         'BadMinutes': 30.0, 'SuspectMinutes': 0.0})
+
+
+def test_a_detector_whose_faults_keep_coming_back_is_never_over():
+    # 2B358 Det 9: stuck on 2 hours on 12/7 and fine after, but faulty on 8 other days of the 3 weeks before.
+    rows = [row(9, [(at(-24), at(-22), 'stuck on')])]
+    history = minutes(9, ['2026-11-20', '2026-11-28'])
+    assert resolved(pd.DataFrame(rows), counts(9, 5), usual(9, 5), pd.Series({'A': END}), history, at(-48)).tolist() == [False]
+    assert resolved(pd.DataFrame(rows), counts(9, 5), usual(9, 5), pd.Series({'A': END}), minutes(9, ['2026-11-20']), at(-48)).tolist() == [True]
+
+
+def test_the_days_a_long_fault_ran_into_the_window_are_not_a_return():
+    # 01081: silent from 11/29 straight into the window; those days are the same fault.
+    rows = [row(1, [(at(-48), at(5.7), 'silent')])]
+    history = minutes(1, ['2026-11-29', '2026-11-30', '2026-12-01', '2026-12-02', '2026-12-05'])
+    assert resolved(pd.DataFrame(rows), counts(1, 5), usual(1, 5), pd.Series({'A': END}), history, at(-48)).tolist() == [True]
