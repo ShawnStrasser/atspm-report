@@ -27,7 +27,7 @@ import numpy as np
 import pandas as pd
 
 from .alarm_processing import ALARM_EVENT_CLASSES, ALARM_HISTORY_DAYS, FLASH_EVENT_IDS
-from . import coordination_holding
+from . import controller_event_checks, coordination_holding
 from .detector_triage import usual_detector_counts
 from .preempt_processing import PREEMPT_HISTORY_DAYS
 from . import today as today_check
@@ -190,20 +190,25 @@ def load_inputs(con, report_date, *, signals: pd.DataFrame, config: Optional[dic
 def _controller_events(con, table, settings, report_day, report_end, end):
     """The raw events the checks on them read, as a relation on con (nothing is read here), or None when none of them is
     switched on: flash_verification_enabled reads 1, 173 and 174 over the report day and on to as_of (for Today);
-    coordination_holding_enabled its EVENT_IDS over the report day and the plan events of the PLAN_LEAD_DAYS before."""
+    coordination_holding_enabled its EVENT_IDS over the report day and the plan events of the PLAN_LEAD_DAYS before; each
+    check of controller_event_checks its own events over the report day and the LEAD_DAYS before."""
     flash, holding = settings.get('flash_verification_enabled'), settings.get(coordination_holding.CONFIG_SWITCH)
-    if not (flash or holding):
+    event_ids = controller_event_checks.event_ids(settings)
+    if not (flash or holding or event_ids):
         return None
-    ids = sorted(set(FLASH_EVENT_IDS if flash else ()) | set(coordination_holding.EVENT_IDS if holding else ()))
-    plan_ids = ', '.join(str(i) for i in coordination_holding.PLAN_EVENT_IDS)
-    lead = report_day - timedelta(days=coordination_holding.PLAN_LEAD_DAYS)
+    ids = sorted(set(FLASH_EVENT_IDS if flash else ()) | set(coordination_holding.EVENT_IDS if holding else ()) | set(event_ids))
+    params = {'start': report_day, 'end': end if flash else report_end}
     where = f"(TimeStamp >= $start AND TimeStamp < $end AND EventId IN ({', '.join(str(i) for i in ids)}))"
     if holding:
+        plan_ids = ', '.join(str(i) for i in coordination_holding.PLAN_EVENT_IDS)
+        params['lead'] = report_day - timedelta(days=coordination_holding.PLAN_LEAD_DAYS)
         where += f" OR (TimeStamp >= $lead AND TimeStamp < $start AND EventId IN ({plan_ids}))"
+    if event_ids:
+        params['event_lead'] = report_day - timedelta(days=controller_event_checks.LEAD_DAYS)
+        where += f" OR (TimeStamp >= $event_lead AND TimeStamp < $start AND EventId IN ({', '.join(str(i) for i in event_ids)}))"
     try:
         return con.sql(f'SELECT CAST(DeviceId AS VARCHAR) AS DeviceId, CAST(TimeStamp AS TIMESTAMP) AS TimeStamp, EventId, '
-                       f'Parameter FROM "{table}" WHERE {where}',
-                       params={'start': report_day, 'end': end if flash else report_end, **({'lead': lead} if holding else {})})
+                       f'Parameter FROM "{table}" WHERE {where}', params=params)
     except Exception:
         return None
 

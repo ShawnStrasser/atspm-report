@@ -40,6 +40,7 @@ import re
 import pandas as pd
 
 from .alarm_processing import FLASH_EVENT_CLASSES, FLASH_INPUT_WORDS, URGENT_FLASH_CLASSES
+from .controller_event_checks import CATEGORY as CONTROLLER_EVENTS_CATEGORY
 from .coordination_holding import CATEGORY as HOLDING_CATEGORY, URGENT, REVIEW
 from .atspm_detector_health import ALERT_TYPE, FAULT_STATUSES, PED, VEHICLE, common_failure_words, lasts_to_end
 from .detector_triage import FAULT_KINDS, KIND_WORDS, OTHER_PHASES, PED_KINDS, SERVICE_LOST
@@ -56,6 +57,8 @@ DETECTORS, PED_CATEGORY, SKIPS, MAX_OUTS, CONFLICTS, CLEARANCE, PREEMPT, ALARMS,
     'Detectors', 'Ped', 'Phase skips', 'Max outs', 'Conflicts', 'Clearance', 'Preempt', 'Alarms', 'Missing data')
 # Coordination holding (coordination_holding_enabled).
 COORDINATION = HOLDING_CATEGORY
+# Checks on controller events (controller_event_checks): manual control, stop time, power failures, preempt max presence, TSP.
+CONTROLLER_EVENTS = CONTROLLER_EVENTS_CATEGORY
 # The checks on atspm's per-phase measures (measure_section), all of them one area. A signal with nothing else never
 # comes here for them (one area never qualifies), but they count beside its other problems and belong with a detector or
 # button fault on the same phase.
@@ -71,7 +74,7 @@ SEVERITY = {
     'preempt fault': 4.0, 'flash alarm': 4.0, 'service lost': 4.0,
     'harm to other phases': 3.0, SKIPS: 3.0,
     MAX_OUTS: 2.0, MEASURES: 2.0, 'preempt change': 2.0, ALARMS: 2.0, 'coordination urgent': 2.0,
-    DETECTORS: 1.0, PED_CATEGORY: 1.0, 'skips rare': 1.0, COORDINATION: 1.0,
+    DETECTORS: 1.0, PED_CATEGORY: 1.0, 'skips rare': 1.0, COORDINATION: 1.0, CONTROLLER_EVENTS: 1.0,
     MISSING: 0.0,
 }
 CLEARANCE_SCALE = 5.0
@@ -95,7 +98,7 @@ PHASE_CATEGORIES = frozenset({MAX_OUTS, SKIPS, MEASURES})
 # What an area's score is worth by how many days before the most recent day of data its latest new problem was; older still counts the last.
 RECENCY_WEIGHTS = (1.0, 0.5, 0.25)
 # The table's rows, and so the charts' order, with Missing data always last.
-ROW_ORDER = [SERVICE_ROW, HARM_ROW, MAX_OUTS, SKIPS, MEASURES, CONFLICTS, CLEARANCE, PREEMPT, ALARMS, COORDINATION, PED_CATEGORY, OTHER_DETECTORS_ROW, INFORMATION_ROW, MISSING]
+ROW_ORDER = [SERVICE_ROW, HARM_ROW, MAX_OUTS, SKIPS, MEASURES, CONFLICTS, CLEARANCE, PREEMPT, ALARMS, COORDINATION, CONTROLLER_EVENTS, PED_CATEGORY, OTHER_DETECTORS_ROW, INFORMATION_ROW, MISSING]
 PREEMPT_CHANGES = ('Increase', 'Decrease')
 FLASH_ALARMS = ('MMU Flash', 'Flash - MMU', 'Flash - Fault Monitor')
 LABEL_WORDS = {'stuck on (together)': 'stuck on', 'count zone held ON': 'stuck on', 'counts dropped': 'counts fall',
@@ -655,6 +658,23 @@ def _holding_problems(frame) -> list:
     return problems
 
 
+def _controller_event_problems(frame) -> list:
+    """Controller event findings (controller_event_checks.event_findings), one problem per signal, a line per finding (by
+    time) with its grade."""
+    if frame is None or frame.empty:
+        return []
+    problems = []
+    rows = frame.assign(DeviceId=frame['DeviceId'].astype(str), _held=False, Date=pd.to_datetime(frame['End']).dt.normalize())
+    for device, group in rows.groupby('DeviceId', sort=False):
+        lines = []
+        for _, row in group.sort_values('Start', na_position='first').iterrows():
+            line = _line(row['Text'])
+            line['grade'] = row['Grade']
+            lines.append(line)
+        problems.append(_problem(device, CONTROLLER_EVENTS, SEVERITY[CONTROLLER_EVENTS], len(group), lines, group))
+    return problems
+
+
 def _alarm_problems(frame, conflicts=frozenset()) -> list:
     if frame is None or frame.empty:
         return []
@@ -722,7 +742,8 @@ def _combined(new_alerts: dict, held_back: dict, key: str) -> pd.DataFrame:
 
 
 def _collect(new_alerts: dict, held_back: dict, alarms: pd.DataFrame, info: pd.DataFrame, skip_retention_days: int,
-             counts: pd.DataFrame = None, runs: dict = None, holding: pd.DataFrame = None) -> list:
+             counts: pd.DataFrame = None, runs: dict = None, holding: pd.DataFrame = None,
+             controller_events: pd.DataFrame = None) -> list:
     health = _combined(new_alerts, held_back, ALERT_TYPE)
     faults = _faults(health, info)
     told = set()
@@ -739,26 +760,28 @@ def _collect(new_alerts: dict, held_back: dict, alarms: pd.DataFrame, info: pd.D
     if alarms is not None and not alarms.empty:
         problems += _alarm_problems(alarms.assign(DeviceId=alarms['DeviceId'].astype(str)), {problem['DeviceId'] for problem in conflicts})
     problems += _holding_problems(holding)
+    problems += _controller_event_problems(controller_events)
     problems += _measure_problems({alert_type: _combined(new_alerts, held_back, alert_type) for alert_type in measure_section.alert_types()})
     return problems
 
 
 def collect_problems(new_alerts: dict, held_back: dict = None, alarms: pd.DataFrame = None, detector_info: pd.DataFrame = None,
                      skip_retention_days: int = 14, detector_counts: pd.DataFrame = None, signal_phases: dict = None,
-                     holding: pd.DataFrame = None) -> tuple:
+                     holding: pd.DataFrame = None, controller_events: pd.DataFrame = None) -> tuple:
     """Each signal's problems, one row per area (PROBLEM_COLUMNS), and {device: its information text}.
 
     new_alerts and held_back: alert type -> rows, as the report holds them. detector_info: DeviceId, Detector, Phase.
     signal_phases: {device: the phases it runs}, so a rise on every one of them reads 'all phases'. holding: the coordination
-    holding findings (category Coordination), new every run.
+    holding findings (category Coordination), new every run. controller_events: the controller event findings (category
+    Controller events), new every run.
     Lines and Harm tell everything; Points, Links and LastDay count only what is new, so a problem that is only held back has none.
     """
     info = detector_info if detector_info is not None else pd.DataFrame(columns=['DeviceId', 'Detector', 'Phase'])
-    told = pd.DataFrame(_collect(new_alerts, held_back, alarms, info, skip_retention_days, detector_counts, signal_phases, holding),
+    told = pd.DataFrame(_collect(new_alerts, held_back, alarms, info, skip_retention_days, detector_counts, signal_phases, holding, controller_events),
                         columns=PROBLEM_COLUMNS)
     # An alarm that repeats is not new, however it is held.
     new_alarms = alarms[alarms['TotalCount'] <= alarms['DayCount']] if alarms is not None and not alarms.empty else None
-    counted = pd.DataFrame(_collect(new_alerts, None, new_alarms, info, skip_retention_days, detector_counts, signal_phases, holding),
+    counted = pd.DataFrame(_collect(new_alerts, None, new_alarms, info, skip_retention_days, detector_counts, signal_phases, holding, controller_events),
                            columns=PROBLEM_COLUMNS)
     points = counted.set_index(['DeviceId', 'Category'])[['Points', 'Links', 'Items', 'LastDay', 'OnPhases']]
     keys = pd.MultiIndex.from_frame(told[['DeviceId', 'Category']])

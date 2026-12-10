@@ -55,7 +55,7 @@ from .alarm_processing import (
     flash_verdicts,
     verify_flash_alarms,
 )
-from . import coordination_holding
+from . import controller_event_checks, coordination_holding
 from .preempt_cascade import (
     DIRECTION_LONG_HOLD,
     DIRECTION_STUCK,
@@ -112,6 +112,7 @@ from .detector_triage import attach_triage, rank_detectors, silent_ped_phases, u
 from .signal_focus import (
     ALARMS as FOCUS_ALARMS,
     COORDINATION as FOCUS_COORDINATION,
+    CONTROLLER_EVENTS as FOCUS_CONTROLLER_EVENTS,
     active_detectors,
     detectors_down_together,
     known_detectors,
@@ -787,6 +788,14 @@ class ReportGenerator:
               cycles, with the cause (a walk running past its split, a preempt or TSP), and slow transitions after a plan
               change. One day of data is enough. signal_problems category 'Coordination' (each line with its 'grade') and
               result 'coordination_holding'; no report section. Default: False
+            - manual_control_check_enabled, interval_advance_check_enabled, stop_time_check_enabled,
+              power_failure_check_enabled, preempt_max_presence_check_enabled, tsp_not_granted_check_enabled,
+              tsp_check_out_check_enabled (bool): Checks on controller events from the raw events (controller_events; see
+              controller_event_checks), each told for the report day: manual control on (with its interval advances),
+              interval advances with manual control off, stop time outside a preempt or flash, repeated or long power
+              failures, preempt calls timed out at max presence, TSP check-ins never granted where other TSP numbers were,
+              and TSP check-ins mostly without a check-out. signal_problems category 'Controller events' (each line
+              'review') and result 'controller_event_findings'; no report section. Default: False
             - joke_index (int): Specific joke index. Default: None (auto-cycle by date)
             - custom_logo_path (str): Path to custom logo. Default: None (use ODOT logo)
         """
@@ -899,6 +908,9 @@ class ReportGenerator:
             # Checks on the raw controller events (controller_events). Off until approved.
             'flash_verification_enabled': True,
             coordination_holding.CONFIG_SWITCH: True,
+            # Checks on controller events (controller_event_checks): manual control, interval advance, stop time, power
+            # failures, preempt max presence, TSP. Off until approved.
+            **{switch: False for switch in controller_event_checks.CHECKS},
             'report_title': 'Signal Health Report',
             'all_regions_label': 'All Regions',
         }
@@ -1086,7 +1098,8 @@ class ReportGenerator:
             controller_events: Raw controller events (DeviceId, TimeStamp, EventId, Parameter), only read by the checks
                 switched on that need them: flash_verification_enabled (173, 174 and 1 over the report day, and up to
                 as_of for Today) and coordination_holding_enabled (coordination_holding.EVENT_IDS over the report day, and
-                the plan events 131-149 of the day before). A DuckDB relation is queried on its own connection, so only
+                the plan events 131-149 of the day before), and each check of controller_event_checks (its events over the
+                report day and the day before). A DuckDB relation is queried on its own connection, so only
                 the findings are read.
             report_date: The day the report covers (a date). By default the latest timeline day (else the day after the
                 latest has_data day, less one). Given, every input is cut at the midnight after it, so rows from later days
@@ -1388,8 +1401,9 @@ class ReportGenerator:
         alarm_alerts = build_alarm_alerts(updated_alarm_history, report_date=report_day)
         # The checks on the raw events judge the report day only; the flash state after it (up to as_of) only tells Today.
         events_day = None
+        event_checks = controller_event_checks.switched_on(self.config)
         if not _is_empty(controller_events) and (self.config['flash_verification_enabled']
-                                                 or self.config[coordination_holding.CONFIG_SWITCH]):
+                                                 or self.config[coordination_holding.CONFIG_SWITCH] or event_checks):
             events_day = (report_end - pd.Timedelta(days=1) if report_end is not None else report_day)
             if events_day is None:
                 latest = query_table(controller_events, "SELECT MAX(CAST(TimeStamp AS TIMESTAMP)) AS t FROM raw")['t'].iloc[0]
@@ -1402,6 +1416,10 @@ class ReportGenerator:
             log_message("Checking coordination holding...", 1, verbosity)
             holding_findings = (coordination_holding.holding_findings(controller_events, events_day) if events_day is not None
                                 else pd.DataFrame(columns=coordination_holding.COLUMNS))
+        event_findings = None
+        if event_checks:
+            log_message("Checking controller events...", 1, verbosity)
+            event_findings = controller_event_checks.event_findings(controller_events, events_day, self.config)
         log_message(
             f"Processed controller alarms. Shape: {alarm_alerts.shape}",
             1,
@@ -1769,12 +1787,12 @@ class ReportGenerator:
         problems, problem_information = collect_problems(
             final_alerts, {} if today_so_far else suppressed_alerts, alarm_alerts, atspm_info,
             self.config['phase_skip_retention_days'],
-            detector_counts=focus_counts, signal_phases=runs, holding=holding_findings)
+            detector_counts=focus_counts, signal_phases=runs, holding=holding_findings, controller_events=event_findings)
         if today_so_far and problems is not None and len(problems):
-            # only what shows today: last seen today, and the alarms and coordination holding (judged on today alone; an
-            # alarm also seen in the last six weeks is no first one, so has no LastDay)
+            # only what shows today: last seen today, and the alarms, coordination holding and controller events (judged on
+            # today alone; an alarm also seen in the last six weeks is no first one, so has no LastDay)
             day = pd.Timestamp(report_date).normalize()
-            problems = problems[problems['Category'].isin([FOCUS_ALARMS, FOCUS_COORDINATION])
+            problems = problems[problems['Category'].isin([FOCUS_ALARMS, FOCUS_COORDINATION, FOCUS_CONTROLLER_EVENTS])
                                 | (pd.to_datetime(problems['LastDay'], errors='coerce') == day)].reset_index(drop=True)
         if report_end is not None and as_of is not None and problems is not None:
             problems = problems.copy()
@@ -1811,6 +1829,7 @@ class ReportGenerator:
                 'silent_ped_phases': silent_phases,
                 'hourly_data': hourly_data,
                 **({'coordination_holding': holding_findings} if holding_findings is not None else {}),
+                **({'controller_event_findings': event_findings} if event_findings is not None else {}),
                 **self._everything_found(suppressed_alerts, coordination_all, insight_waiting, problem_information),
             }
 
@@ -2154,6 +2173,7 @@ class ReportGenerator:
             'silent_ped_phases': silent_phases,
             'hourly_data': hourly_data,
             **({'coordination_holding': holding_findings} if holding_findings is not None else {}),
+            **({'controller_event_findings': event_findings} if event_findings is not None else {}),
             **self._everything_found(suppressed_alerts, coordination_all, insight_waiting, problem_information),
             # What the emailed reports drew, so a caller can tell which alerts their tables and charts showed.
             'email_listing': {
