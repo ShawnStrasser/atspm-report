@@ -1,0 +1,72 @@
+import pandas as pd
+
+from atspm_report.dead_detectors import carried_dead_detectors, carry_tiers
+from atspm_report.detector_triage import DATA_ONLY, OTHER_PHASES, RANK_COLUMNS, SERVICE_LOST
+
+DAY = pd.Timestamp('2026-12-07')          # a Monday
+LAST = pd.Timestamp('2026-11-29 02:15')   # the detectors' last count
+
+
+def _has_data(devices, days):
+    return pd.DataFrame([{'TimeStamp': day + pd.Timedelta(minutes=15 * k), 'DeviceId': device, 'Score': 1.0}
+                         for device in devices for day in days for k in range(96)])
+
+
+def _terminations(rows):
+    """rows: (device, phase, day, measure, total per hour) -> 24 hourly bins of that day."""
+    return pd.DataFrame([{'TimeStamp': day + pd.Timedelta(hours=h), 'DeviceId': device, 'Phase': phase,
+                          'PerformanceMeasure': measure, 'Total': total}
+                         for device, phase, day, measure, total in rows for h in range(24)])
+
+
+def _case(phases_today, phases_normal, detectors, past_days_ago=3, judged=()):
+    days = list(pd.date_range('2026-11-16', '2026-12-07'))
+    normal_days = [d for d in days if d < LAST.normalize()]
+    rows = [('dev-a', ph, d, m, n) for d in normal_days for ph, m, n in phases_normal]
+    rows += [('dev-a', ph, DAY, m, n) for ph, m, n in phases_today]
+    info = pd.DataFrame({'DeviceId': 'dev-a', 'Detector': [det for det, _ in detectors],
+                         'Phase': [float(ph) for _, ph in detectors], 'Function': 'Presence', 'Lanes': 1.0})
+    past = pd.DataFrame({'DeviceId': 'dev-a', 'DetectorType': 'Vehicle', 'Detector': [det for det, _ in detectors],
+                         'Issue': 'fault', 'Date': DAY - pd.Timedelta(days=past_days_ago)})
+    status = pd.DataFrame({'DeviceId': 'dev-a', 'DetectorType': 'Vehicle', 'Detector': [2, *judged]})
+    last = pd.DataFrame({'DeviceId': 'dev-a', 'Detector': [det for det, _ in detectors], 'LastCount': LAST})
+    return carried_dead_detectors(past, status, info, _terminations(rows), _has_data(['dev-a'], days), last, DAY)
+
+
+def test_phase_on_max_recall_is_carried_and_one_running_as_usual_is_not():
+    # 01081 11/29-12/7: Ph1 (dets 1, 13 dead) maxed out every cycle; Ph6 (det 16 dead) kept gapping out.
+    found = _case([(1, 'MaxOut', 70), (6, 'GapOut', 16), (6, 'MaxOut', 2)],
+                  [(1, 'GapOut', 2), (6, 'GapOut', 40)], [(1, 1), (13, 1), (16, 6)])
+    assert sorted(found['Detector']) == [1, 13]
+    detail = found.set_index('Detector').loc[1, 'Detail']
+    assert detail == 'no actuations'
+    assert found.set_index('Detector').loc[1, 'ImpactText'] == 'Ph1 ran to its max or force off on 1,680 of 1,680 greens Mon 12/7 (usually 0%)'
+    assert (found['Label'] == 'silent').all() and (found['Start'] == LAST).all() and (found['Tier'] == OTHER_PHASES).all()
+    assert (found['End'] == pd.Timestamp('2026-12-08')).all()
+
+
+def test_phase_no_longer_served_is_carried():
+    found = _case([(4, 'GapOut', 0)], [(4, 'GapOut', 5)], [(9, 4)])
+    assert list(found['Detector']) == [9]
+    assert found['ImpactText'].iloc[0] == 'Ph4 got 0 greens Mon 12/7 (usually 120)'
+    assert found['Tier'].iloc[0] == SERVICE_LOST
+
+
+def test_carried_tier_replaces_the_triage_one_and_comes_first():
+    carried = _case([(4, 'GapOut', 0)], [(4, 'GapOut', 5)], [(9, 4), (10, 4)])
+    ranked = pd.DataFrame([{**dict.fromkeys(RANK_COLUMNS), 'DeviceId': 'dev-b', 'DetectorType': 'Vehicle', 'Detector': 1,
+                            'Tier': OTHER_PHASES, 'ImpactText': 'x'},
+                           {**dict.fromkeys(RANK_COLUMNS), 'DeviceId': 'dev-a', 'DetectorType': 'Vehicle', 'Detector': 9,
+                            'Tier': DATA_ONLY, 'ImpactText': 'No effect on other phases over 72 h', 'Group': 1.0}])
+    told = carry_tiers(ranked, carried)
+    assert list(zip(told['DeviceId'], told['Detector'], told['Tier'])) == [
+        ('dev-a', 9, SERVICE_LOST), ('dev-a', 10, SERVICE_LOST), ('dev-b', 1, OTHER_PHASES)]
+    assert told.loc[0, 'Group'] == 1.0 and told.loc[0, 'HurtPhases'] == '4'
+    assert told.loc[1, 'ImpactText'] == 'Ph4 got 0 greens Mon 12/7 (usually 120)'
+
+
+def test_phase_already_on_recall_judged_detector_and_old_alert_are_not_carried():
+    assert _case([(1, 'MaxOut', 70)], [(1, 'MaxOut', 70)], [(1, 1)]).empty            # recall before it died too
+    assert _case([(1, 'MaxOut', 70)], [(1, 'GapOut', 2)], [(1, 1)], judged=(1,)).empty  # atspm-detector judged it
+    assert _case([(1, 'MaxOut', 70)], [(1, 'GapOut', 2)], [(1, 1)], past_days_ago=9).empty  # no alert since its last count
+    assert len(_case([(1, 'MaxOut', 70)], [(1, 'GapOut', 2)], [(1, 1)], past_days_ago=8)) == 1  # alerted the day it died

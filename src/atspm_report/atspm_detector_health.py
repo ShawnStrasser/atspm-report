@@ -175,7 +175,8 @@ def _union_minutes(spans) -> float:
     return total
 
 
-def daily_minutes(findings: pd.DataFrame, days, known: pd.DataFrame = None, reported: pd.DataFrame = None) -> pd.DataFrame:
+def daily_minutes(findings: pd.DataFrame, days, known: pd.DataFrame = None, reported: pd.DataFrame = None,
+                  judged: pd.DataFrame = None) -> pd.DataFrame:
     """Bad and suspect minutes of each detector on each of `days` (MINUTES_COLUMNS).
 
     Counted: fault findings of at least MIN_CONFIDENCE, outside lane closures and timing plan changes, that have a
@@ -183,7 +184,9 @@ def daily_minutes(findings: pd.DataFrame, days, known: pd.DataFrame = None, repo
     `known` adds the detectors of the
     stored history: with no finding they get a day of 0, so a clean day lowers their totals. `reported` (DeviceId,
     Date), when given, names the days each signal reported data: a day it did not gets no row at all, unless it has
-    a finding, so an outage leaves the totals as they were.
+    a finding, so an outage leaves the totals as they were. `judged` (DeviceId, DetectorType, Detector), when given,
+    names the detectors atspm-detector judged this run (its status table): it judges only detectors with events in
+    the window, so one silent or held on through the whole window gets no row either, not a clean day.
     """
     days = [pd.Timestamp(day).normalize() for day in days]
     p = findings_frame(findings)
@@ -217,6 +220,11 @@ def daily_minutes(findings: pd.DataFrame, days, known: pd.DataFrame = None, repo
         frame = frame.merge(seen, on=['DeviceId', 'Date'], how='left')
         frame = frame[frame['_seen'].fillna(False).astype(bool) | (frame['BadMinutes'] > 0)
                       | (frame['SuspectMinutes'] > 0)].drop(columns='_seen')
+    if judged is not None:
+        seen = judged[keys].astype({'DeviceId': str, 'Detector': int}).drop_duplicates().assign(_judged=True)
+        frame = frame.merge(seen, on=keys, how='left')
+        frame = frame[frame['_judged'].fillna(False).astype(bool) | (frame['BadMinutes'] > 0)
+                      | (frame['SuspectMinutes'] > 0)].drop(columns='_judged')
     return frame[MINUTES_COLUMNS].reset_index(drop=True)
 
 
@@ -235,14 +243,17 @@ def _minutes_frame(history: pd.DataFrame) -> pd.DataFrame:
 
 def update_minutes_history(history: pd.DataFrame, minutes: pd.DataFrame,
                            keep_days: int = MINUTES_KEEP_DAYS) -> pd.DataFrame:
-    """Stored daily minutes with this run's days in place of the stored ones (the latest run judged them with the
-    most context), trimmed to the last keep_days days. A detector with nothing but zeros left is dropped: with no
-    row its totals are 0 anyway."""
+    """Stored daily minutes with this run's detector-days in place of the stored ones (the latest run judged them
+    with the most context; a detector-day it has no row for keeps its stored row), trimmed to the last keep_days days.
+    A detector with nothing but zeros left is dropped: with no row its totals are 0 anyway."""
     frames = []
     if history is not None and not history.empty:
         old = _minutes_frame(history)
         if minutes is not None and not minutes.empty:
-            old = old[~old['Date'].isin(pd.to_datetime(minutes['Date']).dt.normalize().unique())]
+            new = minutes[['DeviceId', 'DetectorType', 'Detector', 'Date']].astype({'DeviceId': str, 'Detector': int}).assign(
+                Date=lambda t: pd.to_datetime(t['Date']).dt.normalize(), _new=True).drop_duplicates()
+            old = old.astype({'Detector': int}).merge(new, on=['DeviceId', 'DetectorType', 'Detector', 'Date'], how='left')
+            old = old[~old['_new'].fillna(False).astype(bool)].drop(columns='_new')
         frames.append(old)
     if minutes is not None and not minutes.empty:
         frames.append(minutes[MINUTES_COLUMNS])
@@ -407,7 +418,7 @@ def _evidence_dicts(rows: pd.DataFrame) -> list:
 
 def build_atspm_detector_health_alerts(findings: pd.DataFrame, report_date=None, minutes_history: pd.DataFrame = None,
                                        days: int = 3, reported: pd.DataFrame = None,
-                                       info: pd.DataFrame = None) -> tuple:
+                                       info: pd.DataFrame = None, judged: pd.DataFrame = None) -> tuple:
     """Alerts for the report day, and the daily minutes history updated with this window -> (alerts, history).
 
     Fault alerts (Issue 'fault'): a detector or ped button with a fault finding in this window whose bad or suspect
@@ -415,7 +426,7 @@ def build_atspm_detector_health_alerts(findings: pd.DataFrame, report_date=None,
     more. Information alerts: each detector with a lane closure of MIN_CLOSURE_MINUTES or more or a timing plan
     change, each ped button with a set-up issue. The `days` days ending on the report day feed the minutes. Date is
     the report day (without one, the latest finding's day, else yesterday). `reported`: see daily_minutes. `info`:
-    the detector table (see detector_info), for the phase and function in the alert text.
+    the detector table (see detector_info), for the phase and function in the alert text. `judged`: see daily_minutes.
     """
     p = findings_frame(findings)
     if report_date is None:
@@ -424,7 +435,8 @@ def build_atspm_detector_health_alerts(findings: pd.DataFrame, report_date=None,
 
     window_days = [report_date - pd.Timedelta(days=k) for k in range(days - 1, -1, -1)]
     stored = _minutes_frame(minutes_history) if minutes_history is not None and not minutes_history.empty else None
-    history = update_minutes_history(minutes_history, daily_minutes(p, window_days, known=stored, reported=reported))
+    history = update_minutes_history(minutes_history, daily_minutes(p, window_days, known=stored, reported=reported,
+                                                                       judged=judged))
     if p.empty:
         return pd.DataFrame(columns=ALERT_COLUMNS), history
 

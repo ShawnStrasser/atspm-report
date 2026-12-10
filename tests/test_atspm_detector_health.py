@@ -256,6 +256,22 @@ def test_history_keeps_only_detectors_with_minutes():
     assert list(update_minutes_history(None, new)['Detector']) == [3]
 
 
+def test_detector_not_judged_keeps_its_stored_minutes():
+    # 01081 det 16: held on from Sun 02:16 with no events after it; the 12/1 run (11/29-12/1) found it, the 12/2 run
+    # (11/30-12/2) did not judge it (no events in its window) while det 2 at the same signal was judged clean.
+    days = lambda last: [pd.Timestamp(last) - pd.Timedelta(days=k) for k in (2, 1, 0)]
+    reported = pd.DataFrame({'DeviceId': 'dev-a', 'Date': pd.date_range('2026-11-29', '2026-12-02')})
+    held = pd.DataFrame([_finding('dev-a', 16, '2026-11-29 02:16', '2026-12-02 00:00', 'stuck on', 0.99),
+                         _finding('dev-a', 2, '2026-12-01 08:00', '2026-12-01 09:00', 'stuck on', 0.99)])
+    judged = pd.DataFrame({'DeviceId': 'dev-a', 'DetectorType': 'Vehicle', 'Detector': [2, 16]})
+    first = update_minutes_history(None, daily_minutes(held, days('2026-12-01'), reported=reported, judged=judged))
+    later = daily_minutes(pd.DataFrame(), days('2026-12-02'), known=first, reported=reported, judged=judged[judged['Detector'] == 2])
+    history = update_minutes_history(first, later).set_index(['Detector', 'Date'])['BadMinutes']
+    assert history[(16, pd.Timestamp('2026-11-30'))] == 1440 and history[(16, pd.Timestamp('2026-12-01'))] == 1440
+    assert (16, pd.Timestamp('2026-12-02')) not in history.index
+    assert 2 not in history.index.get_level_values(0)   # judged and clean: the later run's 0 replaced its only minutes
+
+
 def test_history_from_before_ped_health_is_read():
     old = pd.DataFrame({'DeviceId': 'dev-a', 'Detector': 3, 'Date': pd.to_datetime(['2026-10-19']), 'BadMinutes': [200.0]})
     merged = update_minutes_history(old, None)

@@ -85,6 +85,7 @@ from .preempt_processing import (
 from .overlap_dual_indication_processing import dual_indications_frame, overlap_dual_indication_sql
 from .atspm_detector_health import (
     ALERT_TYPE as ATSPM_DETECTOR_HEALTH,
+    FINDING_COLUMNS as ATSPM_FINDING_COLUMNS,
     FAULT_STATUSES as ATSPM_FAULT_STATUSES,
     PED as ATSPM_PED,
     VEHICLE as ATSPM_VEHICLE,
@@ -109,6 +110,7 @@ from .phase_conflict_processing import (
     validate_timeline,
 )
 from .detector_triage import attach_triage, rank_detectors, silent_ped_phases, usual_detector_counts
+from .dead_detectors import carried_dead_detectors, carry_tiers
 from .signal_focus import (
     ALARMS as FOCUS_ALARMS,
     COORDINATION as FOCUS_COORDINATION,
@@ -829,6 +831,12 @@ class ReportGenerator:
             # (atspm_detector_health.resolved): not shown and not filed, so one that comes back is new. Not in a today-so-far
             # run, which keeps what came and went (user, 2026-12-09: the report is for issues still going on).
             'hide_resolved_faults': False,
+            # Keep alerting a vehicle detector that alerted after its last count and has logged nothing since before the
+            # health window (so atspm-detector no longer judges it) while its phase runs to max out or force off, or is no
+            # longer served (dead_detectors; user, 2026-12-10). One whose phase runs as usual may have been taken out on
+            # purpose.
+            # Needs atspm_detector_status and dead_detector_inputs.
+            'carry_dead_detectors': False,
             # A lasting change in delay per vehicle, split failures or platoon ratio is told only while the latest day of
             # data is still nearer the new level (measure_checks._still_changed; user, 2026-12-09). Not in a today-so-far run.
             'measure_changes_still_on': False,
@@ -968,10 +976,12 @@ class ReportGenerator:
         preempt_events: Optional[TableLike] = None,
         atspm_detector_findings: Optional[TableLike] = None,
         atspm_detector_minutes: Optional[pd.DataFrame] = None,
+        atspm_detector_status: Optional[pd.DataFrame] = None,
         atspm_detector_config: Optional[pd.DataFrame] = None,
         ped_press_counts: Optional[TableLike] = None,
         atspm_ped_inputs: Optional[pd.DataFrame] = None,
         detector_usual_counts: Optional[TableLike] = None,
+        dead_detector_inputs: Optional[dict] = None,
         expected_data_end=None,
         split_failures: Optional[TableLike] = None,
         arrival_on_green: Optional[TableLike] = None,
@@ -1064,6 +1074,11 @@ class ReportGenerator:
                 DetectorType, Detector, Date, BadMinutes, SuspectMinutes), carried
                 across runs like alarm_history (returned as
                 'updated_atspm_detector_minutes').
+            atspm_detector_status: atspm-detector's status table of the same run
+                (DeviceId, DetectorType, Detector, ...): the detectors it judged. It
+                judges only detectors with events in its window; one it did not
+                judge keeps its stored minutes. None counts every stored detector
+                without a finding as clean.
             atspm_detector_config: The detector table the health run read
                 (DeviceId, Detector, phase, function, lanes). The findings table
                 names no phase, so this puts 'Ph6 Advance' in the tables and groups
@@ -1079,6 +1094,12 @@ class ReportGenerator:
                 weekend, clock, Total), the traffic weights of the detector triage; see
                 detector_triage.usual_detector_counts. Without it the triage reads them
                 off detector_counts, which only reach over the health window.
+            dead_detector_inputs: For carry_dead_detectors: 'last_counts' (DeviceId,
+                Detector, LastCount: the end of each detector's last 15-minute bin with a
+                count), and 'terminations' and 'has_data' reaching back before those
+                counts (a detector dead for weeks is judged against the weeks before it
+                died), at least for the signals with a detector silent since before the
+                health window.
             split_failures, arrival_on_green, platoon_ratio, approach_delay: atspm's
                 per-phase measures in 15-minute bins, each optional; a check or chart that
                 needs one is left out without it. A DuckDB relation is filtered to the
@@ -1539,6 +1560,17 @@ class ReportGenerator:
         updated_atspm_minutes = atspm_detector_minutes
         atspm_info = atspm_detector_info(atspm_detector_config)
         silent_phases = pd.DataFrame()
+        carried = None
+        if self.config['carry_dead_detectors'] and atspm_detector_findings is not None and report_day is not None:
+            if atspm_detector_status is None or dead_detector_inputs is None:
+                raise ValueError("carry_dead_detectors needs atspm_detector_status and dead_detector_inputs")
+            carried = carried_dead_detectors(past_alerts.get(ATSPM_DETECTOR_HEALTH), atspm_detector_status, atspm_info,
+                                             dead_detector_inputs['terminations'], dead_detector_inputs['has_data'],
+                                             dead_detector_inputs['last_counts'], report_day)
+            log_message(f"Carrying {len(carried)} dead detectors whose phase runs to its limit or is not served", 1, verbosity)
+            if not carried.empty:
+                atspm_detector_findings = pd.concat([_to_pandas(atspm_detector_findings), carried[ATSPM_FINDING_COLUMNS]],
+                                                    ignore_index=True)
         # No measure from a detector while it is faulting: when each phase's stop-bar and advance zones had a known fault.
         measure_faults = None
         if any(table is not None for table in (split_failures, arrival_on_green, platoon_ratio, approach_delay)):
@@ -1553,6 +1585,7 @@ class ReportGenerator:
                 _to_pandas(atspm_detector_findings), report_date=report_day,
                 minutes_history=atspm_detector_minutes,
                 reported=_reported_days(has_data), info=atspm_detector_config,
+                judged=atspm_detector_status,
             )
             # The health judges several days for context; the report shows only the
             # days no earlier report showed (the report day, plus a skipped one).
@@ -1581,7 +1614,7 @@ class ReportGenerator:
                     coordination=coordination_agg, approach_delay=approach_delay, arrival_on_green=arrival_on_green,
                     measure_faults=measure_faults,
                 )
-                atspm_alerts = attach_triage(atspm_alerts, triage_rows)
+                atspm_alerts = attach_triage(atspm_alerts, carry_tiers(triage_rows, carried))
                 silent_phases = silent_ped_phases(pedestrian, terminations, has_data, atspm_alerts['Date'].max())
             new_alerts[ATSPM_DETECTOR_HEALTH] = atspm_alerts
             log_message(
