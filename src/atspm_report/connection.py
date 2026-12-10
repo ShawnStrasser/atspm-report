@@ -284,9 +284,9 @@ def _judged(counts, presses) -> pd.DataFrame:
 def _dead_detector_inputs(con, t, ids, window_start, report_end, judged, detector_config, timezone) -> Dict[str, pd.DataFrame]:
     """generate()'s dead_detector_inputs: each vehicle detector's last count (LastCount: the end of its last 15-minute
     bin with a count) over the DEAD_DETECTOR_LOOKBACK_DAYS before the health window, for those the check did not judge
-    (no count since before the window) and, given detector_config, that are configured; and the terminations and
-    has_data of their signals from dead_detectors.NORMAL_DAYS before the earliest of those counts to the report day's
-    end. Empty frames when there is none."""
+    (no count since before the window) and, given detector_config, that are configured; and the has_data of their
+    signals and the terminations of their phases, from dead_detectors.NORMAL_DAYS before each signal's earliest such
+    count to the report day's end. Empty frames when there is none."""
     out = {'last_counts': pd.DataFrame({'DeviceId': pd.Series(dtype=object), 'Detector': pd.Series(dtype='int64'),
                                         'LastCount': pd.Series(dtype='datetime64[ns]')}),
            'terminations': pd.DataFrame({'TimeStamp': pd.Series(dtype='datetime64[ns]'), 'DeviceId': pd.Series(dtype=object),
@@ -310,18 +310,28 @@ def _dead_detector_inputs(con, t, ids, window_start, report_end, judged, detecto
     if last.empty:
         return out
     out['last_counts'] = last.reset_index(drop=True)
-    devices = sorted({int(d) for d in last['DeviceId']})
-    marks = ', '.join('?' * len(devices))
-    start = last['LastCount'].min().normalize() - timedelta(days=dead_detectors.NORMAL_DAYS)
-    terminations = _frame(con, f'SELECT TimeStamp, DeviceId, Phase, PerformanceMeasure, Total FROM "{t["terminations"]}" '
-                               f'WHERE TimeStamp >= ? AND TimeStamp < ? AND DeviceId IN ({marks})',
-                          [start, report_end, *devices], timezone)
-    has_data = _frame(con, f'SELECT TimeStamp, DeviceId FROM "{t["has_data"]}" WHERE TimeStamp >= ? AND TimeStamp < ? '
-                           f'AND DeviceId IN ({marks})', [start, report_end, *devices], timezone)
-    if terminations is not None:
-        out['terminations'] = terminations
-    if has_data is not None:
-        out['has_data'] = has_data
+    phases = {}
+    if detector_config is not None and 'phase' in detector_config.columns:
+        config = detector_config.assign(DeviceId=detector_config['DeviceId'].astype(str),
+                                        Detector=detector_config['Detector'].astype('int64'))
+        phases = {device: sorted({int(p) for p in group['phase'].dropna()})
+                  for device, group in config.merge(last[['DeviceId', 'Detector']]).groupby('DeviceId')}
+    terminations, has_data = [], []
+    for device, group in last.groupby('DeviceId'):    # each signal from NORMAL_DAYS before its own earliest last count
+        start = group['LastCount'].min().normalize() - timedelta(days=dead_detectors.NORMAL_DAYS)
+        only = phases.get(device)
+        phase_filter = f" AND Phase IN ({', '.join(str(p) for p in only)})" if only else ''
+        terminations.append(_frame(con, f'SELECT TimeStamp, DeviceId, Phase, PerformanceMeasure, Total FROM "{t["terminations"]}" '
+                                        f'WHERE TimeStamp >= ? AND TimeStamp < ? AND DeviceId = ?{phase_filter}',
+                                   [start, report_end, int(device)], timezone))
+        has_data.append(_frame(con, f'SELECT TimeStamp, DeviceId FROM "{t["has_data"]}" WHERE TimeStamp >= ? AND TimeStamp < ? '
+                                    'AND DeviceId = ?', [start, report_end, int(device)], timezone))
+    terminations = [frame for frame in terminations if frame is not None]
+    has_data = [frame for frame in has_data if frame is not None]
+    if terminations:
+        out['terminations'] = pd.concat(terminations, ignore_index=True)
+    if has_data:
+        out['has_data'] = pd.concat(has_data, ignore_index=True)
     return out
 
 

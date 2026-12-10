@@ -140,6 +140,7 @@ def test_a_dead_detector_whose_phase_runs_to_its_max_keeps_alerting():
     assert list(dead['last_counts']['Detector']) == [5]
     assert dead['last_counts']['LastCount'].iloc[0] == pd.Timestamp('2026-12-01 02:15')
     assert pd.to_datetime(dead['terminations']['TimeStamp']).min() <= pd.Timestamp('2026-11-17')   # 14 days before it died
+    assert set(dead['terminations']['Phase']) == {2}                                           # only its phase
 
     def detector_lines(run_config):
         connection.run(con, pd.Timestamp('2026-12-07').date(), signals=signals, config=run_config, detector_config=detectors,
