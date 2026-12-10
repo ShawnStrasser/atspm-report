@@ -73,3 +73,33 @@ def test_table_and_signal_focus_say_it():
     problems = _clearance_problems(alerts)
     assert len(problems) == 1 and problems[0]['Points'] > 0
     assert 'usually 6.5 s, over 6.0 s maximum' in str(problems[0]['Lines'])
+
+
+def _generate(timeline, signals, past_alerts):
+    from unittest.mock import patch
+    generator = ReportGenerator({'verbosity': 0, 'figures_per_device': 1, 'clearance_max_enabled': True})
+    with patch('atspm_report.generator.create_device_plots', return_value=[]), \
+         patch('atspm_report.generator.create_phase_skip_plots', return_value=[]), \
+         patch('atspm_report.generator.generate_pdf_report', return_value={}):
+        return generator.generate(signals=signals, timeline=timeline, past_alerts=past_alerts)
+
+
+def test_generate_tells_it_then_holds_it_back_as_ongoing():
+    from datetime import datetime, timedelta
+    signals = pd.DataFrame([{'DeviceId': 'c1', 'Name': 'Clearance Signal', 'Region': 'R1'}])
+    now = datetime(2026, 12, 8, 12, 0, 0, 200000)
+    timeline = pd.DataFrame({
+        'DeviceId': ['c1'] * 6, 'StartTime': [now - timedelta(minutes=i) for i in range(6)],
+        'EndTime': [now - timedelta(minutes=i) + timedelta(seconds=6.5) for i in range(6)],
+        'Duration': [6.5] * 6, 'IsValid': [True] * 6, 'EventClass': ['Yellow'] * 6, 'EventValue': [2] * 6,
+    })
+    first = _generate(timeline, signals, {})
+    told = first['alerts']['clearance_intervals']
+    assert len(told) == 1 and told.iloc[0]['MaxSeconds'] == 6.0
+    history = first['updated_past_alerts']['clearance_intervals']
+    assert len(history) == 1 and 'MaxSeconds' not in history.columns
+
+    second = _generate(timeline, signals, {'clearance_intervals': history})
+    assert second['alerts']['clearance_intervals'].empty
+    held = second['held_back_alerts']['clearance_intervals']
+    assert len(held) == 1 and held.iloc[0]['MaxSeconds'] == 6.0

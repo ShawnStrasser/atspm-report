@@ -117,7 +117,7 @@ Score = the severity of each area, plus 1 for each area, plus 2 for each pair of
 | 3 | Harm to other phases (a point more for each further phase, up to 2), phase skips at least once a day |
 | 2 | Max outs, performance measure changes (delay per vehicle, split failures, platoon ratio; never enough on their own, they belong with a detector or button fault on the same phase), a change in preempt calls, other alarms |
 | 1 | Detector and ped button faults with no measured effect, rare skips, missing data |
-| 5 x the square root of the share of samples | Clearance: how common it is, not that it happened. 1% of samples scores 0.5, 25% scores 2.5. Long clearances count half |
+| 5 x the square root of the share of samples | Clearance: how common it is, not that it happened. 1% of samples scores 0.5, 25% scores 2.5. Long clearances count half; a usual duration over the MUTCD maximum (`clearance_max_enabled`) counts as long on every sample, 2.5 |
 
 A problem covering 3 or more detectors, phases or movements scores a point more (not clearance). Two problems belong together when one can explain the other: a stuck detector and max outs on its phase, a silent detector and skips on its phase, a detector or button measured to slow a phase that also alerts, a ped button and max outs or skips on its phase, a flash alarm and a conflict. Measured: they share a phase. Inferred: the one caused the other, so the narrative says likely. Lane closures, timing plan changes and ped set-up issues score nothing and are named in the narrative.
 
