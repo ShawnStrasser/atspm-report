@@ -45,6 +45,21 @@ the green carries at its usual best (the phase's BLOCK_TOP_QUANTILE of vehicles 
 HEADWAY per cycle per lane, at most 1). Listed when blocked BLOCK_BINS_A_DAY bins on STATE_DAYS days, and in under half
 of its bins at that occupancy (always low when occupied points to the count zone, not to a blockage).
 
+Two more checks, each behind its own switch (CHECK_SWITCHES, off by default; timing_insights_enabled turns on the six
+above), judged the same way: STATE_HOURS hours a day on STATE_DAYS of the judged weekdays, HOUR_FROM to HOUR_TO.
+
+  Cycle Longer than Demand  one row per signal. An hour counts when the whole hour runs coordinated (cycle length over 0,
+                plan not 254 / 255) on a cycle of LONG_CYCLE_SECONDS or more, every measured side phase (the phases
+                other than 2 and 6) gaps out on LONG_CYCLE_GAP_SHARE of its greens, the side phases wait LONG_CYCLE_WAIT
+                seconds or more on average (phase_wait's AvgPhaseWait, 15-minute bins with a skip left out) and the
+                coordinated phases leave a queue on under LOW_SPLIT_FAIL of cycles: no phase uses the cycle. An hour
+                in which any phase of the signal had a stop-bar fault or a zone held on is not judged.
+  Poor Progression  phases 2 and 6 in coordinated hours (measure_checks._coordinated_hours, from measure_checks.PLATOON_FROM,
+                as platoon_change_alerts): full hours with PROGRESSION_MIN_ARRIVALS arrivals or more and no advance-zone
+                fault, platoon ratio (summed, then divided) POOR_PLATOON_RATIO or under (HCM arrival type 1 or 2), while
+                the other coordinated phase is not at FAVOURED_PLATOON_RATIO or over in the same hour (one direction
+                favoured over the other is a choice of offsets, not poor progression).
+
 No measure from a faulting detector: hours with a known fault on the phase's stop-bar zone are left out, and so are hours
 whose green occupancy never dropped under STUCK_OCCUPANCY (a zone held on). Judged days: the last JUDGED_DAYS weekdays up
 to the report day, holidays left out.
@@ -61,7 +76,7 @@ from typing import Optional
 import numpy as np
 import pandas as pd
 
-from . import measure_inputs
+from . import measure_checks, measure_inputs
 from .duckdb_utils import columns as table_columns, is_relation, to_pandas
 from .focus_overview import days_label
 from .utils import log_message
@@ -78,8 +93,15 @@ MAX_RECALL = 'Max Recall despite Detection'
 NEEDS_GREEN = 'Needs More Green'
 CAPACITY = 'Max Capacity'
 BOTTLENECK = 'Downstream Bottleneck'
+LONG_CYCLE = 'Cycle Longer than Demand'
+PROGRESSION = 'Poor Progression'
 # Report order, the first kept when a report is long (user, 2026-11-23: Downstream Bottleneck, then Max Capacity, last).
-CHECKS = (PREMATURE, MAXOUT_LOW, MAX_RECALL, NEEDS_GREEN, BOTTLENECK, CAPACITY)
+CHECKS = (PREMATURE, MAXOUT_LOW, MAX_RECALL, NEEDS_GREEN, LONG_CYCLE, PROGRESSION, BOTTLENECK, CAPACITY)
+# The checks timing_insights_enabled turns on; the others each have their own switch.
+GREEN_USE_CHECKS = (PREMATURE, MAXOUT_LOW, MAX_RECALL, NEEDS_GREEN, BOTTLENECK, CAPACITY)
+CHECK_SWITCHES = {LONG_CYCLE: 'long_cycle_check_enabled', PROGRESSION: 'poor_progression_check_enabled'}
+# One row per signal (Phase 0)
+SIGNAL_CHECKS = (CAPACITY, LONG_CYCLE)
 
 # The user's own words for each table (2026-11-23).
 NOTES = {
@@ -94,6 +116,10 @@ NOTES = {
     CAPACITY: 'Signals that are at capacity on all phases.',
     BOTTLENECK: 'Phases that are getting backed up by a downstream bottleneck. They are wasting green time by giving it to '
                 'vehicles that have nowhere to go.',
+    LONG_CYCLE: 'Coordinated signals whose side phases gap out on most cycles yet wait long for green, while the '
+                'coordinated phases have no split failures.',
+    PROGRESSION: 'Coordinated phases whose traffic arrives on red more than at random (platoon ratio 0.85 or under; '
+                 '1.0 is random arrivals).',
 }
 
 # ---- Thresholds: study of 2026-11-19 to 11-23, ODOT weekdays 11-09 to 11-17 -------------------------------------------
@@ -129,6 +155,14 @@ BLOCK_TOP_QUANTILE = 0.95
 BLOCK_MIN_BINS, BLOCK_MIN_VEHICLES = 200, 500
 BLOCK_BINS_A_DAY = 4
 IDEAL_OCCUPANCY = (40, 70)           # % of green; split failures under 1 % of cycles below 40 %, over 5 % from 70 %
+# Cycle Longer than Demand and Poor Progression (2026-12-09): provisional, no data reviewed yet.
+COORDINATED_PHASES = (2, 6)
+LONG_CYCLE_SECONDS = 90.0
+LONG_CYCLE_GAP_SHARE = 0.8
+LONG_CYCLE_WAIT = 45.0               # seconds, side phases' average wait
+POOR_PLATOON_RATIO = 0.85            # HCM arrival type 2 and below
+FAVOURED_PLATOON_RATIO = 1.15        # HCM arrival type 4 and above
+PROGRESSION_MIN_ARRIVALS = 200       # an hour, on the phase
 
 ALERT_COLUMNS = ['DeviceId', 'Date', 'Phase', 'Check', 'Severity', 'Rank', 'Detail', 'Donors', 'DaysSeen', 'DaysJudged',
                  'ChartData']
@@ -137,6 +171,8 @@ PHASE_COLOURS = {1: '#0072B2', 2: '#E69F00', 3: '#009E73', 4: '#D55E00', 5: '#CC
                  8: '#555555'}
 INK, MUTED, BLUE, RED, BAND = '#222222', '#666666', '#2a78d6', '#d04a3c', '#3a9d5d'
 MAXOUT_TITLE, SPLIT_TITLE, GOR_TITLE = 'Percent MaxOut/ForceOff', 'Percent Split Failures', 'Green Occupancy Ratio'
+WAIT_TITLE, PLATOON_TITLE, ARRIVALS_TITLE = 'Average Phase Wait', 'Platoon Ratio', 'Arrivals per Hour'
+AXIS_LABELS = {'gor': '% of green', 'sec': 'Seconds', 'pr': 'Platoon ratio', 'arr': 'Vehicles / hour'}
 CHART_WIDTH = 7.5
 
 
@@ -218,6 +254,9 @@ def _hours_sql(has_pattern: bool) -> list:
                    sum(least(sf, gap) * gap / nullif(gap + mx + fo, 0)) AS sf_go
             FROM bins WHERE hr >= {HOUR_FROM} AND hr < {HOUR_TO}
             GROUP BY DeviceId, Phase, day, hr HAVING sum(cyc) >= {MIN_HOUR_CYCLES}""",
+        # the signal-hours with any phase faulted or held on (Cycle Longer than Demand judges the whole signal)
+        f"""CREATE TEMP TABLE hbad AS SELECT DISTINCT DeviceId, day, hr FROM h
+            WHERE gor_min >= {STUCK_OCCUPANCY} OR {measure_inputs.masked_sql('h', measure_inputs.STOP_BAR, time_column='hts')}""",
         f"DELETE FROM h WHERE gor_min >= {STUCK_OCCUPANCY}",
         f"DELETE FROM h WHERE {measure_inputs.masked_sql('h', measure_inputs.STOP_BAR, time_column='hts')}",
         f"""CREATE TEMP TABLE served AS
@@ -270,19 +309,54 @@ FROM sets x LEFT JOIN sig USING (DeviceId)
 LEFT JOIN far_rings fr ON fr.DeviceId = x.DeviceId AND fr.side = 1 - x.side"""
 
 
+def enabled_checks(config: dict) -> tuple:
+    """The checks a run's config turns on, in report order: timing_insights_enabled the six green-use checks, and
+    CHECK_SWITCHES each its own."""
+    on = set(GREEN_USE_CHECKS) if config.get(CONFIG_SWITCH) else set()
+    on |= {check for check, switch in CHECK_SWITCHES.items() if config.get(switch)}
+    return tuple(check for check in CHECKS if check in on)
+
+
 def build_insight_alerts(split_failures, terminations, report_day, signals: Optional[pd.DataFrame] = None,
                          pedestrian=None, coordination_agg=None, actuations=None, detectors: Optional[pd.DataFrame] = None,
-                         faults: Optional[pd.DataFrame] = None, verbosity: int = 0) -> pd.DataFrame:
-    """The Timing Insights of the report day: ALERT_COLUMNS, one row per signal, phase and check (Phase 0 for Max
-    Capacity, which is about the whole signal). Empty, quietly, without split_failures and terminations or a report day.
-    detectors: detector_info() rows (DeviceId, Detector, Phase, Function, Lanes), for the count zones of Downstream
-    Bottleneck, which also needs actuations."""
-    if report_day is None or not measure_inputs.present(split_failures) or not measure_inputs.present(terminations):
+                         faults: Optional[pd.DataFrame] = None, verbosity: int = 0, phase_wait=None, platoon_ratio=None,
+                         checks=GREEN_USE_CHECKS) -> pd.DataFrame:
+    """The Timing Insights of the report day: ALERT_COLUMNS, one row per signal, phase and check (Phase 0 for the
+    SIGNAL_CHECKS, about the whole signal). checks: which to run (default GREEN_USE_CHECKS). Empty, quietly, without
+    a report day or the tables a check needs: split_failures and terminations for all but Poor Progression, phase_wait
+    and coordination_agg too for Cycle Longer than Demand, platoon_ratio and coordination_agg (with Pattern) for Poor
+    Progression. detectors: detector_info() rows (DeviceId, Detector, Phase, Function, Lanes), for the count zones of
+    Downstream Bottleneck, which also needs actuations."""
+    checks = set(checks)
+    if report_day is None or not checks:
         return _empty()
     days = judged_days(report_day)
     if not days:
         return _empty()
     devices = sorted(signals['DeviceId'].astype(str).unique()) if signals is not None and 'DeviceId' in signals.columns else None
+    faults = faults if faults is not None else measure_inputs.fault_spans()
+    parts = []
+    if checks - {PROGRESSION} and measure_inputs.present(split_failures) and measure_inputs.present(terminations):
+        parts.append(_green_use(split_failures, terminations, days, devices, pedestrian, coordination_agg, actuations,
+                                detectors, faults, phase_wait, checks))
+    if PROGRESSION in checks and measure_inputs.present(platoon_ratio) and measure_inputs.present(coordination_agg):
+        parts.append(_progression(platoon_ratio, coordination_agg, days, devices, faults))
+    parts = [p for p in parts if not p.empty]
+    if not parts:
+        return _empty()
+    nd = len(days)
+    alerts = pd.concat(parts, ignore_index=True)
+    alerts = alerts.assign(Date=pd.Timestamp(days[0]).normalize(), DaysJudged=nd)
+    alerts['Date'] = alerts['Date'].astype('datetime64[us]')
+    alerts = alerts.sort_values(['Check', 'Rank', 'Severity'], ascending=[True, True, False])[ALERT_COLUMNS].reset_index(drop=True)
+    log_message(f"Timing insights: {len(alerts)} alerts on {days[0]:%Y-%m-%d} ({nd} weekdays judged): "
+                + ', '.join(f"{c} {int((alerts['Check'] == c).sum())}" for c in CHECKS if c in checks), 1, verbosity)
+    return alerts
+
+
+def _green_use(split_failures, terminations, days, devices, pedestrian, coordination_agg, actuations, detectors, faults,
+               phase_wait, checks: set) -> pd.DataFrame:
+    """The alerts of the checks from split failures and terminations (all but Poor Progression), with ChartData."""
     sf = _read(split_failures, ['TimeStamp', 'DeviceId', 'Phase', 'Green_Time', 'Green_Occupancy', 'Split_Failure', 'Cycles'],
                days, devices, required=['Green_Time', 'Green_Occupancy', 'Split_Failure', 'Cycles'])
     term = _read(terminations, ['TimeStamp', 'DeviceId', 'Phase', 'PerformanceMeasure', 'Total'], days, devices)
@@ -296,9 +370,12 @@ def build_insight_alerts(split_failures, terminations, report_day, signals: Opti
              if measure_inputs.present(coordination_agg) else
              pd.DataFrame({'TimeStamp': pd.Series(dtype='datetime64[us]'), 'DeviceId': pd.Series(dtype=str),
                            'CycleLength': pd.Series(dtype=float)}))
-    faults = faults if faults is not None else measure_inputs.fault_spans()
+    long_cycle = LONG_CYCLE in checks and measure_inputs.present(phase_wait) and not coord.empty
+    waits = (_read(phase_wait, ['TimeStamp', 'DeviceId', 'Phase', 'AvgPhaseWait', 'TotalSkips'], days, devices,
+                   required=['AvgPhaseWait']) if long_cycle else pd.DataFrame())
+    long_cycle = long_cycle and not waits.empty
     zones = pd.DataFrame()
-    if detectors is not None and len(detectors) and measure_inputs.present(actuations) \
+    if BOTTLENECK in checks and detectors is not None and len(detectors) and measure_inputs.present(actuations) \
             and {'DeviceId', 'Detector', 'Phase', 'Function'} <= set(detectors.columns):
         zones = detectors[(detectors['Function'] == 'Count') & detectors['Phase'].notna()]
         if devices is not None:
@@ -350,6 +427,7 @@ def build_insight_alerts(split_failures, terminations, report_day, signals: Opti
                    sum(cyc) AS cyc, sum(sf) AS sf, sum(sf_go) AS sf_go
             FROM s GROUP BY ALL""").df()
         block = _bottleneck(con, counts, zones) if not counts.empty else (pd.DataFrame(), pd.DataFrame())
+        cycles = _long_cycle(con, waits, 'Pattern' in coord.columns) if long_cycle else None
     finally:
         con.close()
 
@@ -376,9 +454,8 @@ def build_insight_alerts(split_failures, terminations, report_day, signals: Opti
     for dev, grp in cap.groupby('DeviceId'):
         severity = float(signal_hours.at[dev, 'hours'] / nd)
         seen = int(signal_hours.at[dev, 'days_seen'])
-        phases = ' and '.join(', '.join(str(int(p)) for p in sorted(grp['Phase'])).rsplit(', ', 1))
         rows.append(dict(DeviceId=dev, Phase=0, Check=CAPACITY, Severity=severity, Rank=0,
-                         Detail=f"Phase{'s' if len(grp) > 1 else ''} {phases} short of green with no time to spare elsewhere, {severity:.1f} hours a day "
+                         Detail=f"Phase{'s' if len(grp) > 1 else ''} {_phase_list(grp['Phase'])} short of green with no time to spare elsewhere, {severity:.1f} hours a day "
                                 f"on {seen} of {nd} weekdays.",
                          Donors='', DaysSeen=seen))
     for r in premature.itertuples(index=False):
@@ -390,20 +467,126 @@ def build_insight_alerts(split_failures, terminations, report_day, signals: Opti
         rows.append(dict(DeviceId=r.DeviceId, Phase=int(r.Phase), Check=BOTTLENECK, Severity=float(r.hours / nd), Rank=0,
                          Detail=f"Green occupied but few vehicles leaving, {r.hours / nd:.1f} hours a day on {int(r.days_seen)} of {nd} weekdays.",
                          Donors='', DaysSeen=int(r.days_seen)))
+    long_rows, waits_hourly, cycle_hourly = cycles if cycles is not None else (pd.DataFrame(), None, None)
+    for r in long_rows.itertuples(index=False):
+        severity = float(r.hours / nd)
+        rows.append(dict(DeviceId=r.DeviceId, Phase=0, Check=LONG_CYCLE, Severity=severity, Rank=0,
+                         Detail=f"{r.cycle:.0f} s cycle; side phases {_phase_list(r.phases.split(','))} gap out on "
+                                f"{100 * r.gap_share:.0f} % of greens yet wait {r.wait:.0f} s, {severity:.1f} hours a day on "
+                                f"{int(r.days_seen)} of {nd} weekdays.",
+                         Donors='', DaysSeen=int(r.days_seen)))
+    rows = [r for r in rows if r['Check'] in checks]
     if not rows:
         return _empty()
     alerts = pd.DataFrame(rows)
     missing = served.groupby('DeviceId')['Phase'].apply(set).to_dict()
     by_signal = dict(tuple(hourly[hourly['Phase'].between(1, 8)].groupby('DeviceId')))
     by_phase = dict(tuple(points.groupby(['DeviceId', 'Phase']))) if not points.empty else {}
+    waits_of = dict(tuple(waits_hourly.groupby('DeviceId'))) if waits_hourly is not None else {}
+    cycle_of = dict(tuple(cycle_hourly.groupby('DeviceId'))) if cycle_hourly is not None else {}
     alerts['ChartData'] = [_chart_data(by_signal.get(a.DeviceId, hourly.iloc[:0]), by_phase.get((a.DeviceId, a.Phase)), a.Check,
-                                       missing.get(a.DeviceId, set()))
+                                       missing.get(a.DeviceId, set()), waits_of.get(a.DeviceId), cycle_of.get(a.DeviceId))
                            for a in alerts.itertuples(index=False)]
-    alerts = alerts.assign(Date=pd.Timestamp(days[0]).normalize(), DaysJudged=nd)
-    alerts['Date'] = alerts['Date'].astype('datetime64[us]')
-    alerts = alerts.sort_values(['Check', 'Rank', 'Severity'], ascending=[True, True, False])[ALERT_COLUMNS].reset_index(drop=True)
-    log_message(f"Timing insights: {len(alerts)} alerts on {days[0]:%Y-%m-%d} ({nd} weekdays judged): "
-                + ', '.join(f"{c} {int((alerts['Check'] == c).sum())}" for c in CHECKS), 1, verbosity)
+    return alerts
+
+
+def _phase_list(phases) -> str:
+    """'2, 4, 6 and 8'."""
+    return ' and '.join(', '.join(str(int(p)) for p in sorted(int(p) for p in phases)).rsplit(', ', 1))
+
+
+def _long_cycle(con, waits: pd.DataFrame, has_pattern: bool) -> tuple:
+    """(Cycle Longer than Demand: DeviceId, days_seen, hours, cycle, gap_share, wait, phases; each phase's average wait
+    by hour; each signal's cycle by hour, coordinated hours only), from the hours tables on con."""
+    free_pattern = " AND Pattern NOT IN (254, 255)" if has_pattern else ''
+    coordinated = ', '.join(map(str, COORDINATED_PHASES))
+    con.register('wait_in', waits)
+    con.execute(f"""CREATE TEMP TABLE ch AS
+        SELECT CAST(DeviceId AS VARCHAR) AS DeviceId, CAST(TimeStamp AS DATE) AS day, hour(TimeStamp) AS hr,
+               min(coalesce(CycleLength, 0)) AS cyc_min, mode(CycleLength) AS cyc,
+               bool_and(coalesce(coalesce(CycleLength, 0) > 0{free_pattern}, FALSE)) AS coord
+        FROM co_in GROUP BY ALL""")
+    skips = "coalesce(TotalSkips, 0) = 0" if 'TotalSkips' in waits.columns else "TRUE"
+    con.execute(f"""CREATE TEMP TABLE wh AS
+        SELECT CAST(DeviceId AS VARCHAR) AS DeviceId, CAST(Phase AS INTEGER) AS Phase, CAST(TimeStamp AS DATE) AS day,
+               hour(TimeStamp) AS hr, avg(AvgPhaseWait) FILTER (WHERE {skips}) AS wait
+        FROM wait_in WHERE hour(TimeStamp) >= {HOUR_FROM} AND hour(TimeStamp) < {HOUR_TO} GROUP BY ALL""")
+    con.execute(f"""CREATE TEMP TABLE lc AS
+        WITH side AS (SELECT s.DeviceId, s.day, s.hr, s.Phase, s.gap, s.gap + s.mx + s.fo AS ends, w.wait
+                      FROM s LEFT JOIN wh w USING (DeviceId, Phase, day, hr)
+                      WHERE s.Phase BETWEEN 1 AND 8 AND s.Phase NOT IN ({coordinated})),
+             main AS (SELECT DeviceId, day, hr, max(sfr) AS sfr FROM s WHERE Phase IN ({coordinated}) GROUP BY ALL),
+             sg AS (SELECT DeviceId, day, hr, bool_and(ends > 0 AND gap >= {LONG_CYCLE_GAP_SHARE} * ends) AS all_gap,
+                           bool_and(wait IS NOT NULL) AS waited, avg(wait) AS wait, sum(gap) AS gap, sum(ends) AS ends,
+                           string_agg(Phase::VARCHAR, ',' ORDER BY Phase) AS phases
+                    FROM side GROUP BY ALL)
+        SELECT sg.*, c.cyc FROM sg JOIN ch c USING (DeviceId, day, hr) JOIN main m USING (DeviceId, day, hr)
+        WHERE c.coord AND c.cyc_min >= {LONG_CYCLE_SECONDS} AND sg.all_gap AND sg.waited AND sg.wait >= {LONG_CYCLE_WAIT}
+          AND m.sfr < {LOW_SPLIT_FAIL}
+          AND NOT EXISTS (SELECT 1 FROM hbad b WHERE b.DeviceId = sg.DeviceId AND b.day = sg.day AND b.hr = sg.hr)""")
+    found = con.execute(f"""
+        WITH d AS (SELECT DeviceId, day FROM lc GROUP BY ALL HAVING count(*) >= {STATE_HOURS})
+        SELECT DeviceId, count(DISTINCT day) AS days_seen, count(*) AS hours, mode(cyc) AS cycle,
+               sum(gap) / sum(ends) AS gap_share, avg(wait) AS wait, mode(phases) AS phases
+        FROM lc JOIN d USING (DeviceId, day) GROUP BY ALL HAVING count(DISTINCT day) >= {STATE_DAYS}""").df()
+    waits_hourly = con.execute("SELECT DeviceId, Phase, hr, avg(wait) AS wait FROM wh GROUP BY ALL").df()
+    cycle_hourly = con.execute(f"""SELECT DeviceId, hr, avg(cyc) FILTER (WHERE coord) AS cyc FROM ch
+                                   WHERE hr >= {HOUR_FROM} AND hr < {HOUR_TO} GROUP BY ALL""").df()
+    return found, waits_hourly, cycle_hourly
+
+
+def _progression(platoon_ratio, coordination_agg, days: list, devices, faults: pd.DataFrame) -> pd.DataFrame:
+    """Poor Progression alerts with ChartData (platoon ratio and arrivals by hour of phases 2 and 6)."""
+    days = [d for d in days if d >= measure_checks.PLATOON_FROM]
+    if not days:
+        return _empty()
+    start, end = min(days), max(days) + pd.Timedelta(days=1)
+    hours = measure_inputs.hourly_platoon(platoon_ratio, start, end, devices, days)
+    coordinated = measure_checks._coordinated_hours(coordination_agg, start, end, devices)
+    if hours.empty or coordinated.empty:
+        return _empty()
+    phases = ', '.join(map(str, COORDINATED_PHASES))
+    con = measure_inputs.connect()
+    try:
+        con.register('h_all', hours.assign(hr=pd.to_datetime(hours['hr']).astype('datetime64[us]')))
+        con.register('k', coordinated)
+        con.register('faults', faults)
+        con.execute(f"""CREATE TEMP TABLE p AS
+            WITH h AS (SELECT h_all.* FROM h_all SEMI JOIN k USING (DeviceId, hr)
+                       WHERE Phase IN ({phases}) AND bins = 4 AND gs > 0 AND arr >= {PROGRESSION_MIN_ARRIVALS}
+                         AND hour(hr) >= {HOUR_FROM} AND hour(hr) < {HOUR_TO})
+            SELECT h.*, CAST(hr AS DATE) AS day, hour(hr) AS hh, gre / arr / (gs / (bins * {measure_inputs.BIN_SECONDS}.0)) AS pr
+            FROM h WHERE NOT {measure_inputs.masked_sql('h', measure_inputs.ADVANCE)}""")
+        # the other coordinated phase favoured in the same hour: a choice of offsets, not poor progression
+        con.execute(f"""CREATE TEMP TABLE pf AS
+            SELECT a.*, a.pr <= {POOR_PLATOON_RATIO} AND coalesce(o.pr < {FAVOURED_PLATOON_RATIO}, TRUE) AS poor
+            FROM p a LEFT JOIN p o ON o.DeviceId = a.DeviceId AND o.hr = a.hr
+                 AND o.Phase = {sum(COORDINATED_PHASES)} - a.Phase""")
+        found = con.execute(f"""
+            WITH d AS (SELECT DeviceId, Phase, day FROM pf WHERE poor GROUP BY ALL HAVING count(*) >= {STATE_HOURS})
+            SELECT DeviceId, Phase, count(DISTINCT day) AS days_seen, count(*) AS hours,
+                   sum(gre) / sum(arr) / (sum(gs) / (sum(bins) * {measure_inputs.BIN_SECONDS}.0)) AS pr
+            FROM pf JOIN d USING (DeviceId, Phase, day) WHERE poor
+            GROUP BY ALL HAVING count(DISTINCT day) >= {STATE_DAYS}""").df()
+        hourly = con.execute(f"""
+            SELECT DeviceId, Phase, hh AS hr, sum(gre) / sum(arr) / (sum(gs) / (sum(bins) * {measure_inputs.BIN_SECONDS}.0)) AS pr,
+                   avg(arr) AS arr
+            FROM p GROUP BY ALL""").df()
+    finally:
+        con.close()
+    if found.empty:
+        return _empty()
+    nd = len(days)
+    rows = []
+    for r in found.itertuples(index=False):
+        severity = float(r.hours / nd)
+        rows.append(dict(DeviceId=r.DeviceId, Phase=int(r.Phase), Check=PROGRESSION, Severity=severity, Rank=0,
+                         Detail=f"Platoon ratio {r.pr:.2f} in coordinated hours, {severity:.1f} hours a day on "
+                                f"{int(r.days_seen)} of {nd} weekdays.",
+                         Donors='', DaysSeen=int(r.days_seen)))
+    alerts = pd.DataFrame(rows)
+    by_signal = dict(tuple(hourly.groupby('DeviceId')))
+    alerts['ChartData'] = [_progression_chart_data(by_signal.get(a.DeviceId, hourly.iloc[:0])) for a in alerts.itertuples(index=False)]
     return alerts
 
 
@@ -457,10 +640,12 @@ def _series(values: pd.Series) -> list:
     return [None if pd.isna(v) else round(float(v), 1) for v in values]
 
 
-def _chart_data(mine: pd.DataFrame, points: Optional[pd.DataFrame], check: str, served: set) -> str:
+def _chart_data(mine: pd.DataFrame, points: Optional[pd.DataFrame], check: str, served: set,
+                waits: Optional[pd.DataFrame] = None, cycles: Optional[pd.DataFrame] = None) -> str:
     """The chart's numbers as JSON (kept with the alert, so an ongoing alert is drawn from what was judged): by hour of
-    day for every measured phase of the signal (mine: its hourly rows), and for a Downstream Bottleneck the phase's
-    15-minute points."""
+    day for every measured phase of the signal (mine: its hourly rows), for a Downstream Bottleneck the phase's
+    15-minute points, and for Cycle Longer than Demand each phase's average wait (waits: Phase, hr, wait) and the
+    cycle (cycles: hr, cyc)."""
     hours = range(HOUR_FROM, HOUR_TO)
     data = {'hours': list(hours), 'phases': {}}
     for ph, grp in mine.groupby('Phase'):
@@ -475,6 +660,22 @@ def _chart_data(mine: pd.DataFrame, points: Optional[pd.DataFrame], check: str, 
     if check == BOTTLENECK and points is not None and not points.empty:
         data['points'] = [[round(float(o) * 100, 1), round(float(v)), bool(b)]
                           for o, v, b in zip(points['occ'], points['vph'], points['blocked'])]
+    if check == LONG_CYCLE:
+        for ph, grp in (waits.groupby('Phase') if waits is not None else ()):
+            data['phases'].setdefault(str(int(ph)), {})['wait'] = _series(grp.set_index('hr')['wait'].reindex(hours))
+        data['cycle'] = _series(cycles.set_index('hr')['cyc'].reindex(hours)) if cycles is not None else []
+    return json.dumps(data, separators=(',', ':'))
+
+
+def _progression_chart_data(mine: pd.DataFrame) -> str:
+    """Poor Progression's chart numbers as JSON: platoon ratio and arrivals an hour by hour of day for the coordinated
+    phases (mine: Phase, hr, pr, arr; coordinated, fault-free hours only)."""
+    hours = range(HOUR_FROM, HOUR_TO)
+    data = {'hours': list(hours), 'phases': {}, 'missing': []}
+    for ph, grp in mine.groupby('Phase'):
+        g = grp.set_index('hr').reindex(hours)
+        data['phases'][str(int(ph))] = {'pr': [None if pd.isna(v) else round(float(v), 2) for v in g['pr']],
+                                        'arr': _series(g['arr'])}
     return json.dumps(data, separators=(',', ':'))
 
 
@@ -519,7 +720,7 @@ def prepare_insight_table(alerts: Optional[pd.DataFrame], signals_df: Optional[p
         return pd.DataFrame(), 0
     total = len(rows)
     rows = _ordered(rows).head(max_rows if max_rows > 0 else len(rows))
-    columns = ['Signal'] + ([] if check == CAPACITY else ['Phase']) + (['Phases with Extra Time'] if check == NEEDS_GREEN else []) + ['Details']
+    columns = ['Signal'] + ([] if check in SIGNAL_CHECKS else ['Phase']) + (['Phases with Extra Time'] if check == NEEDS_GREEN else []) + ['Details']
     rows = rows.assign(Signal=rows['Name'], Phase=rows['Phase'].astype(int), Details=rows['Detail'],
                        **{'Phases with Extra Time': rows['Donors']})
     rows, out_columns = _add_ongoing_column(rows, columns)
@@ -558,7 +759,10 @@ def _panel(ax, title: str, series: dict, me, scale: str, dashed: Optional[dict] 
     ax.set_xticks([7, 10, 13, 16])
     ax.set_xticklabels(['7:00', '10:00', '13:00', '16:00'])
     ax.set_xlim(HOUR_FROM - 0.3, HOUR_TO - 0.7)
-    _style(ax, title, '', '% of green' if scale == 'gor' else '% of cycles')
+    if scale == 'pr':
+        ax.axhline(1.0, color=MUTED, lw=0.8, zorder=1)
+        ax.axhline(POOR_PLATOON_RATIO, color=RED, lw=1.2, ls=':', zorder=1)
+    _style(ax, title, '', AXIS_LABELS.get(scale, '% of cycles'))
 
 
 def _scatter(ax, points: list):
@@ -582,19 +786,26 @@ def _scatter(ax, points: list):
 
 def insight_chart(alert, name: str):
     """By hour of day, one line per phase, the phase in question thick: Premature Gap-Out shows split failures (dashed:
-    with a gap-out) and max-outs; the other checks max-outs, split failures and green occupancy with its ideal range;
-    Downstream Bottleneck adds volume against occupancy, with its own legend."""
+    with a gap-out) and max-outs; Cycle Longer than Demand max-outs and the average wait with the cycle (dashed); Poor
+    Progression the platoon ratio (dotted: POOR_PLATOON_RATIO) and arrivals; the other checks max-outs, split failures
+    and green occupancy with its ideal range; Downstream Bottleneck adds volume against occupancy, with its own legend."""
     from matplotlib.lines import Line2D
     from matplotlib.patches import Patch
     from .visualization import new_figure
     data = json.loads(alert['ChartData'])
     phases = {int(p): v for p, v in sorted(data['phases'].items(), key=lambda kv: int(kv[0]))}
     check = alert['Check']
-    me = None if check == CAPACITY else int(alert['Phase'])
-    mo = {p: v['mo'] for p, v in phases.items()}
-    sf = {p: v['sf'] for p, v in phases.items()}
-    gor = {p: v['gor'] for p, v in phases.items()}
-    if check == PREMATURE:
+    me = None if check in SIGNAL_CHECKS else int(alert['Phase'])
+    mo = {p: v['mo'] for p, v in phases.items() if v.get('mo')}
+    sf = {p: v['sf'] for p, v in phases.items() if v.get('sf')}
+    gor = {p: v['gor'] for p, v in phases.items() if v.get('gor')}
+    cycle = data.get('cycle') or []
+    if check == PROGRESSION:
+        panels = [(PLATOON_TITLE, {p: v['pr'] for p, v in phases.items()}, 'pr', None),
+                  (ARRIVALS_TITLE, {p: v['arr'] for p, v in phases.items()}, 'arr', None)]
+    elif check == LONG_CYCLE:
+        panels = [(MAXOUT_TITLE, mo, 'full', None), (WAIT_TITLE, {p: v['wait'] for p, v in phases.items() if v.get('wait')}, 'sec', None)]
+    elif check == PREMATURE:
         panels = [(SPLIT_TITLE, sf, 'sf', {p: v['sfgo'] for p, v in phases.items() if v.get('sfgo')}), (MAXOUT_TITLE, mo, 'full', None)]
     else:
         panels = [(MAXOUT_TITLE, mo, 'full', None), (SPLIT_TITLE, sf, 'sf', None), (GOR_TITLE, gor, 'gor', None)]
@@ -618,7 +829,14 @@ def insight_chart(alert, name: str):
     sf_top = max([10.0] + ([max(values) * 1.15] if values else []))
     for ax, (title, block, scale, dashed) in zip(chart_axes, panels):
         _panel(ax, title, block, me, scale, dashed)
-        ax.set_ylim(0, sf_top if scale == 'sf' else 103)
+        if scale == 'sec' and cycle:
+            ax.plot(range(HOUR_FROM, HOUR_TO), [np.nan if v is None else v for v in cycle], color=INK, lw=1.4, ls='--', zorder=4)
+        drawn = [v for b in (block, {'c': cycle} if scale == 'sec' else {}) for line in b.values() for v in line if v is not None]
+        if scale in ('sec', 'arr', 'pr'):
+            floor = 1.5 if scale == 'pr' else 10.0
+            ax.set_ylim(0, max(floor, max(drawn) * 1.1) if drawn else floor)
+        else:
+            ax.set_ylim(0, sf_top if scale == 'sf' else 103)
     if data.get('missing'):
         chart_axes[-1].set_xlabel(f"Not measured: Ph {', '.join(map(str, data['missing']))}", fontsize=9, color=MUTED)
 
@@ -636,6 +854,12 @@ def insight_chart(alert, name: str):
     if check == PREMATURE:
         handles += [blank, Line2D([0], [0], color=INK, lw=1.4), Line2D([0], [0], color=INK, lw=1.4, ls='--')]
         labels += ['(', 'All Split Fail', 'Split Fail with Gap Out)']
+    elif check == LONG_CYCLE:
+        handles.append(Line2D([0], [0], color=INK, lw=1.4, ls='--'))
+        labels.append('Cycle Length')
+    elif check == PROGRESSION:
+        handles.append(Line2D([0], [0], color=RED, lw=1.2, ls=':'))
+        labels.append(f'Platoon Ratio {POOR_PLATOON_RATIO}')
     else:
         handles.append(Patch(color=BAND, alpha=0.3, lw=0))
         labels.append(f'Ideal Occupancy {IDEAL_OCCUPANCY[0]}-{IDEAL_OCCUPANCY[1]}%')

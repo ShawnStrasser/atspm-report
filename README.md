@@ -44,6 +44,8 @@ It does **not** fetch data, read or write files, send email, or schedule anythin
 All the checks on delay per vehicle, split failures and platoon ratio (`measure_checks.MEASURE_ALERT_TYPES`) share one report section, **Performance Measure Changes**: one table with the signal, phase, measure, kind of change, value before and now, and what happened. Each check keeps its own alert type, history and suppression. In Signal Focus they are one area (severity 2), told one line per alert; they never bring a signal in alone, and they belong with a detector or button fault on the same phase. A Signal Focus signal leaves this table, as it leaves the others.
 | Coordination holding | `controller_events` (raw events) | Per cycle, whether a signal holds its own programmed plan: patterns out of step on 20%+ of their cycles (with the cause: a walk past its split, a preempt or TSP) and slow transitions after a plan change; one day is enough (opt-in, `signal_problems` only, see below) |
 | Timing Insights | `split_failures` + `terminations` (+ `pedestrian`, `coordination_agg`, `actuations`) | How each phase uses its green over the last six weekdays: premature gap-outs, maxing out despite low demand, max recall despite detection, needs more green, max capacity, downstream bottleneck (opt-in, see below) |
+| Cycle Longer than Demand | `split_failures` + `terminations` + `phase_wait` + `coordination_agg` | A coordinated cycle of 90 s+ while the side phases gap out and still wait 45 s+ (opt-in, in Timing Insights) |
+| Poor Progression | `platoon_ratio` + `coordination_agg` (with `Pattern`) | Phase 2 or 6 with a platoon ratio of 0.85 or under in coordinated hours (opt-in, in Timing Insights) |
 
 Pass only the inputs you have; every argument except `signals` is optional and a missing input just leaves its section out.
 
@@ -85,7 +87,7 @@ The impact chart (`create_coordination_impact_chart`: arrivals on green and dela
 
 ## Timing Insights
 
-With `timing_insights_enabled`, the report ends (before Ongoing Issues) with a **Timing Insights** section: one table per check, each under a line saying what it means, every row with its chart, the worst first, `timing_insights_rows` (3) rows a report. Alerts a table leaves out are not filed as told, so they come up on later runs; the rest are held back as repeats like any alert. Signal Focus does not tell these.
+With `timing_insights_enabled`, the report ends (before Ongoing Issues) with a **Timing Insights** section: one table per check, each under a line saying what it means, every row with its chart, the worst first, `timing_insights_rows` (3) rows a report. `long_cycle_check_enabled` and `poor_progression_check_enabled` each add their table to the section, with or without `timing_insights_enabled`. Alerts a table leaves out are not filed as told, so they come up on later runs; the rest are held back as repeats like any alert. Signal Focus does not tell these.
 
 Everything is judged from the 15-minute tables, by hour from 7:00 to 19:00 on the last six weekdays (holidays left out). Hours with a known fault on the phase's stop-bar zone, or with green occupancy never under 97% (a zone held on), are left out. Nothing is read from controller settings: a phase is on recall when it ran to its limit (max-out or force-off) on 98% of its greens with ped service on under half of them. Phases 2 and 6 are coordinated while a pattern with a cycle length runs, and standard ring and barrier phasing is assumed (2 and 6, 4 and 8 end at the barrier together). A phase is listed when it is in the state 2 hours a day or more on 3 of the 6 days.
 
@@ -96,9 +98,11 @@ Everything is judged from the 15-minute tables, by hour from 7:00 to 19:00 on th
 | Max Recall despite Detection | On recall, not coordinated, occupancy above 0 and under 40%, split failures under 2%, its partner under the same limits. A signal whose every measured phase is on recall (fixed time with detection) goes last |
 | Needs More Green | Runs to its limit on half its greens with 20% split failures while a phase with spare (split failures under 2%, occupancy under 50%) can give it time: its own ring and side, any phase in a single ring, or across the barrier when every ring serving that side has one. The table names them |
 | Max Capacity | One row per signal: a phase short of green, no measured phase with spare, and 3 in 4 of the phases it serves with 10% split failures. Not listed with a Downstream Bottleneck |
+| Cycle Longer than Demand | `long_cycle_check_enabled`. One row per signal: an hour coordinated throughout on a cycle of 90 s or more, every measured side phase (not 2 or 6) gapping out on 80% of its greens, the side phases waiting 45 s or more on average (`phase_wait`, bins with a skip left out) and phases 2 and 6 with split failures under 2%. An hour any phase of the signal had a stop-bar fault is not judged |
+| Poor Progression | `poor_progression_check_enabled`. Phase 2 or 6 in coordinated hours (cycle length over 0, plan not 254 or 255), from 2026-11-16: a full hour with 200 or more arrivals and no advance-zone fault, platoon ratio 0.85 or under (HCM arrival type 1 or 2), while the other of the two is not at 1.15 or over in that hour (one direction favoured is a choice of offsets) |
 | Downstream Bottleneck | Stop-bar count zones (`Function` 'Count' in `atspm_detector_config`, with `lanes`): a bin from 7:00 to 19:00 with occupancy 85%+, split failures on 20% of cycles and fewer than half the vehicles the green carries at the phase's usual best is blocked; listed when blocked an hour a day on 3 of the days, and in under half its bins at that occupancy |
 
-The charts show by hour, one line per phase with the phase in question thick: percent max-out/force-off, percent split failures and green occupancy ratio with its ideal range (40% to 70%: below 40% split failures stay under 1% of cycles, from 70% they pass 5%). Premature Gap-Out shows split failures with those at a gap-out dashed, and Downstream Bottleneck adds volume (vehicles per hour of green per lane) against occupancy, the blocked bins red.
+The charts show by hour, one line per phase with the phase in question thick: percent max-out/force-off, percent split failures and green occupancy ratio with its ideal range (40% to 70%: below 40% split failures stay under 1% of cycles, from 70% they pass 5%). Premature Gap-Out shows split failures with those at a gap-out dashed; Cycle Longer than Demand shows max-outs and the average phase wait with the cycle length dashed; Poor Progression shows the platoon ratio of phases 2 and 6 (0.85 dotted) and their arrivals per hour; Downstream Bottleneck adds volume (vehicles per hour of green per lane) against occupancy, the blocked bins red.
 
 ## Signal Focus
 
@@ -172,12 +176,12 @@ All inputs except `signals` come straight from atspm's output tables. `DeviceId`
 | `detector_counts` | `actuations` (15-minute counts) | Days covered by `atspm_detector_findings`, chart data only |
 | `has_data` | `has_data` | ~21 days |
 | `pedestrian` | `ped` | ~21 days |
-| `phase_wait` | `phase_wait` | 14 days (`phase_skip_retention_days`) |
+| `phase_wait` | `phase_wait` | 14 days (`phase_skip_retention_days`); the last six weekdays for Cycle Longer than Demand |
 | `coordination_agg` | `coordination_agg` | same as `phase_wait`, chart decoration only; 42 days with `Pattern` for the coordination plan check |
 | `timeline` | `timeline` | 1 day, or up to 42 days (see below) |
 | `preempt_events` | raw events 102, 104, 105 (and 112 where logged) | The days of the stored preempt calls (42); classes bus calls |
 | `arrival_on_green`, `approach_delay` | `arrival_on_green`, `approach_delay` | ~21 days (triage wording, impact charts); 36 for the delay rise check |
-| `platoon_ratio` | `platoon_ratio` | ~21 days for its trend, 36 for the delay rise check; else not needed |
+| `platoon_ratio` | `platoon_ratio` | ~21 days for its trend, 36 for the delay rise check, the last six weekdays for Poor Progression; else not needed |
 | `split_failures` | `split_failures` | ~21 days for its trend; the last six weekdays, with `Green_Time`, for Timing Insights; else not needed |
 | `actuations` | `actuations` (15-minute counts) | The last six weekdays for Timing Insights' Downstream Bottleneck; only the count zones are read |
 | `controller_events` | raw events (`HiResEvents`) | The report day, only for `flash_verification_enabled` and `coordination_holding_enabled` (see Checks on the raw controller events) |
@@ -340,6 +344,8 @@ Pass a plain dict; every key has a default.
 | `platoon_ratio_change_enabled` | `False` | Lasting fall in platoon ratio in coordinated hours, from 2026-11-16 (changepoint), told 9 days after it |
 | `ongoing_figures` / `ongoing_preempt_figures` / `ongoing_coordination_figures` | `None` | Charts per Ongoing Issues table, Ongoing preempt charts per section, Ongoing coordination groups (0: none; `None`: `figures_per_device`, `ongoing_figures`, `coordination_figures`) |
 | `timing_insights_enabled` / `timing_insights_rows` | `False` / `3` | The Timing Insights section and its rows (each with a chart) per table and report |
+| `long_cycle_check_enabled` | `False` | Timing Insights' Cycle Longer than Demand, on its own switch |
+| `poor_progression_check_enabled` | `False` | Timing Insights' Poor Progression, on its own switch |
 | `flash_verification_enabled` | `True` | Flash alarms checked against the raw events: a flipping flash input is a review item, a flash urgent only while still on, Today for alarms |
 | `coordination_holding_enabled` | `True` | Coordination holding from the raw events: out-of-step patterns and slow transitions (`signal_problems` category `Coordination`) |
 | `preempt_rail_numbers` | `None` | Preempt inputs that are rail (the Rail section, longer stuck-on limit); `None` holds every preempt to the rail limit |

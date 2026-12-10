@@ -280,6 +280,7 @@ TODAY_SO_FAR_OFF = {
     'delay_change_enabled': False,
     'platoon_ratio_change_enabled': False,
     timing_insights.CONFIG_SWITCH: False,
+    **{switch: False for switch in timing_insights.CHECK_SWITCHES.values()},
     'preempt_false_calls_enabled': False,
 }
 TODAY_SO_FAR_PREEMPTS = (DIRECTION_STUCK, DIRECTION_LONG_HOLD)
@@ -773,6 +774,15 @@ class ReportGenerator:
               and Downstream Bottleneck, judged over the last six weekdays; needs split_failures (with Green_Time) and
               terminations over those days, and uses pedestrian and coordination_agg, and actuations with the detector
               table's count zones for Downstream Bottleneck. Default: False
+            - long_cycle_check_enabled (bool): Timing Insights' Cycle Longer than Demand, one row per signal: a
+              coordinated cycle of 90 s or more while every side phase (not 2 or 6) gaps out on 80 % or more of its
+              greens, the side phases wait 45 s or more on average and phases 2 and 6 have no split failures, 2 hours
+              a day on 3 of the last six weekdays. Needs split_failures, terminations, phase_wait and coordination_agg.
+              Runs without timing_insights_enabled. Default: False
+            - poor_progression_check_enabled (bool): Timing Insights' Poor Progression: phase 2 or 6 with a platoon
+              ratio of 0.85 or under in coordinated hours (200+ arrivals an hour, the other of the two not at 1.15 or
+              over), 2 hours a day on 3 of the last six weekdays. Needs platoon_ratio and coordination_agg (with
+              Pattern). Runs without timing_insights_enabled. Default: False
             - timing_insights_rows (int): Rows (each with its chart) per Timing Insights table in each report, new and
               ongoing; new alerts left out are not filed, so they come up on a later run. 0: no limit. Default: 3
             - flash_verification_enabled (bool): Check each flash alarm against the raw events (controller_events: 173,
@@ -896,6 +906,8 @@ class ReportGenerator:
             # Timing Insights: off until approved.
             timing_insights.CONFIG_SWITCH: False,
             timing_insights.ROWS_CONFIG: 3,
+            # Timing Insights' Cycle Longer than Demand and Poor Progression, each its own switch: off until reviewed.
+            **{switch: False for switch in timing_insights.CHECK_SWITCHES.values()},
             # Checks on the raw controller events (controller_events). Off until approved.
             'flash_verification_enabled': True,
             coordination_holding.CONFIG_SWITCH: True,
@@ -1588,7 +1600,8 @@ class ReportGenerator:
                 new_alerts[PLATOON_CHANGE] = platoon_change_alerts(platoon_ratio, report_day, measure_faults,
                                                                    coordination=coordination_agg, devices=measure_devices,
                                                                    check_days=check_days, still_on=self.config['measure_changes_still_on'] and not today_so_far)
-            if self.config[timing_insights.CONFIG_SWITCH] and split_failures is not None and not _is_empty(terminations):
+            insight_checks = timing_insights.enabled_checks(self.config)
+            if insight_checks:
                 log_message("Checking timing insights (green use by phase)...", 1, verbosity)
                 # the measure faults with the count zones too (Downstream Bottleneck reads them)
                 insight_faults = measure_inputs.fault_spans(
@@ -1598,7 +1611,8 @@ class ReportGenerator:
                 new_alerts[timing_insights.ALERT_TYPE] = timing_insights.build_insight_alerts(
                     split_failures, terminations, report_day, signals=signals, pedestrian=pedestrian,
                     coordination_agg=coordination_agg, actuations=actuations, detectors=atspm_info,
-                    faults=insight_faults, verbosity=verbosity)
+                    faults=insight_faults, verbosity=verbosity, phase_wait=phase_wait, platoon_ratio=platoon_ratio,
+                    checks=insight_checks)
 
         # The overlap dual indication and signal conflict checks read the report
         # day's clean indications, which are built once for all of them. The dual
