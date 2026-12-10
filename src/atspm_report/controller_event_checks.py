@@ -65,8 +65,8 @@ TSP_MIN_OPEN = 5
 TSP_MIN_OPEN_SHARE = 0.5
 TSP_REPEAT_SECONDS = 30
 
-COLUMNS = ['DeviceId', 'Check', 'Grade', 'Number', 'Start', 'End', 'Count', 'Total', 'Seconds', 'LongestSeconds',
-           'Advances', 'StillOn', 'FromBefore', 'Text']
+COLUMNS = ['DeviceId', 'Check', 'Grade', 'Date', 'Number', 'Start', 'End', 'Count', 'Total', 'Seconds', 'LongestSeconds',
+           'Advances', 'StillOn', 'Text']
 
 
 def switched_on(config) -> list:
@@ -80,27 +80,24 @@ def event_ids(config) -> tuple:
 
 
 # Toggle periods (178, 180): state changes only (a repeated state is a re-log); on to the next change, or still on (NULL).
-# A first change that is off was on from before the data (start NULL).
+# An off with no on before it in the data read is not taken as on: the run of the day before told it.
 _TOGGLES = """
-tch AS (SELECT * FROM (SELECT d, code, ts, (p <> 0) AS st,
+tch AS (SELECT * FROM (SELECT d, code, ts, p, (p <> 0) AS st,
                               LAG(p <> 0) OVER (PARTITION BY d, code ORDER BY ts, p) AS prev
                        FROM ev WHERE code IN (178, 180))
         WHERE prev IS NULL OR st <> prev),
-tper AS (SELECT * FROM (SELECT d, code, CASE WHEN st THEN ts END AS t0,
-                               CASE WHEN st THEN LEAD(ts) OVER w ELSE ts END AS t1, st,
-                               LAG(ts) OVER w IS NULL AS first_change
-                        FROM tch WINDOW w AS (PARTITION BY d, code ORDER BY ts))
-         WHERE (st OR first_change) AND COALESCE(t1, {end}) > {start} AND COALESCE(t0, {lead}) < {end}),"""
+tper AS (SELECT * FROM (SELECT d, code, ts AS t0, LEAD(ts) OVER (PARTITION BY d, code ORDER BY ts, p) AS t1, st FROM tch)
+         WHERE st AND COALESCE(t1, {end}) > {start} AND t0 < {end}),"""
 
 _MANUAL = """
 manual AS (
   SELECT t.d, '{check}' AS chk, NULL::BIGINT AS num, COUNT(*) AS n, NULL::BIGINT AS total, MIN(t.t0) AS t_first,
-         MAX(COALESCE(t.t1, {end})) AS t_last,
-         SUM(epoch(COALESCE(t.t1, {end})) - epoch(COALESCE(t.t0, {start}))) AS secs,
-         MAX(epoch(COALESCE(t.t1, {end})) - epoch(COALESCE(t.t0, {start}))) AS longest,
+         MAX(COALESCE(t.t1, {data_end})) AS t_last,
+         SUM(epoch(COALESCE(t.t1, {data_end})) - epoch(t.t0)) AS secs,
+         MAX(epoch(COALESCE(t.t1, {data_end})) - epoch(t.t0)) AS longest,
          SUM((SELECT COUNT(*) FROM ev a WHERE a.d = t.d AND a.code = 179 AND a.p <> 0
-              AND a.ts >= COALESCE(t.t0, {lead}) AND a.ts <= COALESCE(t.t1, {end})))::BIGINT AS advances,
-         bool_or(t.t1 IS NULL) AS still_on, bool_or(t.t0 IS NULL) AS from_before
+              AND a.ts >= t.t0 AND a.ts <= COALESCE(t.t1, {end})))::BIGINT AS advances,
+         bool_or(t.t1 IS NULL) AS still_on
   FROM tper t WHERE t.code = 178 GROUP BY t.d),"""
 
 _ADVANCE = """
@@ -109,7 +106,7 @@ advance AS (
          MAX(a.ts) AS t_last
   FROM ev a WHERE a.code = 179 AND a.p <> 0 AND a.ts >= {start} AND a.ts < {end}
     AND NOT EXISTS (SELECT 1 FROM tper t WHERE t.d = a.d AND t.code = 178
-                    AND a.ts >= COALESCE(t.t0, {lead}) - INTERVAL {slack} SECOND
+                    AND a.ts >= t.t0 - INTERVAL {slack} SECOND
                     AND a.ts <= COALESCE(t.t1, {end}) + INTERVAL {slack} SECOND)
   GROUP BY a.d),"""
 
@@ -132,13 +129,13 @@ expected AS (
   UNION ALL SELECT d, a - INTERVAL {flash_cushion} SECOND, b + INTERVAL {flash_cushion} SECOND FROM pwr),
 stop AS (
   SELECT t.d, '{check}' AS chk, NULL::BIGINT AS num, COUNT(*) AS n, NULL::BIGINT AS total, MIN(t.t0) AS t_first,
-         MAX(COALESCE(t.t1, {end})) AS t_last,
-         SUM(epoch(COALESCE(t.t1, {end})) - epoch(COALESCE(t.t0, {start}))) AS secs,
-         MAX(epoch(COALESCE(t.t1, {end})) - epoch(COALESCE(t.t0, {start}))) AS longest,
-         bool_or(t.t1 IS NULL) AS still_on, bool_or(t.t0 IS NULL) AS from_before
+         MAX(COALESCE(t.t1, {data_end})) AS t_last,
+         SUM(epoch(COALESCE(t.t1, {data_end})) - epoch(t.t0)) AS secs,
+         MAX(epoch(COALESCE(t.t1, {data_end})) - epoch(t.t0)) AS longest,
+         bool_or(t.t1 IS NULL) AS still_on
   FROM tper t
   WHERE t.code = 180 AND NOT EXISTS (SELECT 1 FROM expected x WHERE x.d = t.d AND x.a <= COALESCE(t.t1, {end})
-                                                              AND x.b >= COALESCE(t.t0, {lead}))
+                                                              AND x.b >= t.t0)
   GROUP BY t.d),"""
 
 _POWER = """
@@ -155,7 +152,7 @@ fails AS (  -- each failure: a 182 (restored by the next event when it is a 184)
 power AS (
   SELECT d, '{check}' AS chk, NULL::BIGINT AS num, COUNT(*) AS n, NULL::BIGINT AS total,
          MIN(COALESCE(t0, t1)) AS t_first, MAX(COALESCE(t1, t0)) AS t_last, SUM(secs) AS secs, MAX(secs) AS longest,
-         bool_or(unrestored) AS still_on, false AS from_before
+         bool_or(unrestored) AS still_on
   FROM fails GROUP BY d
   HAVING COUNT(*) >= {min_failures} OR MAX(secs) >= {long_seconds} OR bool_or(unrestored)),"""
 
@@ -167,8 +164,8 @@ mx AS (
   ASOF LEFT JOIN (SELECT * FROM ev WHERE code = 104) o ON o.d = m.d AND o.p = m.p AND o.ts >= m.ts),
 maxp AS (
   SELECT d, '{check}' AS chk, p AS num, COUNT(*) AS n, NULL::BIGINT AS total, MIN(ts) AS t_first, MAX(ts) AS t_last,
-         NULL::DOUBLE AS secs, MAX(epoch(COALESCE(t_off, {end})) - epoch(t_on)) AS longest,
-         bool_or(t_off IS NULL) AS still_on, false AS from_before
+         NULL::DOUBLE AS secs, MAX(epoch(COALESCE(t_off, {data_end})) - epoch(t_on)) AS longest,
+         bool_or(t_off IS NULL) AS still_on
   FROM mx GROUP BY d, p),"""
 
 # TSP check-ins of the report day with their check-out (the next 115 of the number) and whether priority was given.
@@ -203,13 +200,15 @@ tsp_open AS (
   HAVING COUNT(*) FILTER (WHERE open) >= {min_open} AND COUNT(*) FILTER (WHERE open) >= {min_share} * COUNT(*)),"""
 
 
-def findings_sql(checks, start, end, lead) -> str:
+def findings_sql(checks, start, end, lead, data_end=None) -> str:
     """The query over the table raw for the report day [start, end), with the events from lead: one row per signal (and
-    number) of each check in checks (switch names of CHECKS)."""
+    number) of each check in checks (switch names of CHECKS). data_end (default end, at most end): where the data ends,
+    which is where a period still on ends."""
     checks = [switch for switch in CHECKS if switch in set(checks)]
     ids = sorted({i for switch in checks for i in CHECKS[switch][1]})
     names = {switch: CHECKS[switch][0] for switch in checks}
-    fmt = dict(start=sql_time(start), end=sql_time(end), lead=sql_time(lead))
+    data_end = end if data_end is None else min(pd.Timestamp(data_end), pd.Timestamp(end))
+    fmt = dict(start=sql_time(start), end=sql_time(end), lead=sql_time(lead), data_end=sql_time(data_end))
     parts, selects = [], []
     if {'manual_control_check_enabled', 'interval_advance_check_enabled', 'stop_time_check_enabled'} & set(checks):
         parts.append(_TOGGLES.format(**fmt))
@@ -272,10 +271,8 @@ def _periods_text(what, row, tail='') -> str:
     """Manual control or stop time periods: when, how long, still on."""
     still = ', still on at the end of the data' if row['StillOn'] else ''
     if int(row['Count']) == 1:
-        when = 'from the start of the data' if row['FromBefore'] else f"at {_at(row['Start'])}"
-        return f"{what} on {when} for {_length(row['Seconds'])}{still}{tail}."
-    since = 'the start of the data' if row['FromBefore'] else _at(row['Start'])
-    return (f"{what} on {_times(row['Count'])} from {since}, {_length(row['Seconds'])} in all (longest "
+        return f"{what} on at {_at(row['Start'])} for {_length(row['Seconds'])}{still}{tail}."
+    return (f"{what} on {_times(row['Count'])} from {_at(row['Start'])}, {_length(row['Seconds'])} in all (longest "
             f"{_length(row['LongestSeconds'])}){still}{tail}.")
 
 
@@ -293,10 +290,11 @@ def finding_text(row) -> str:
         return f"Interval advance {_times(n)} from {_at(row['Start'])} to {_at(row['End'])} with manual control off."
     if check == POWER_FAILURE:
         longest = f", longest {_length(row['LongestSeconds'])}" if _known(row['LongestSeconds']) else ''
-        unrestored = '; no power restored logged after the last one' if row['StillOn'] else ''
         if n == 1:
+            unrestored = '; no power restored logged after it' if row['StillOn'] else ''
             length = f" for {_length(row['LongestSeconds'])}" if _known(row['LongestSeconds']) else ''
             return f"Power failed at {_at(row['Start'])}{length}{unrestored}."
+        unrestored = '; no power restored logged after the last one' if row['StillOn'] else ''
         return f"Power failed {_times(n)} from {_at(row['Start'])}{longest}{unrestored}."
     if check == PREEMPT_MAX_PRESENCE:
         call = f" (longest call {_length(row['LongestSeconds'])})" if _known(row['LongestSeconds']) else ''
@@ -311,26 +309,26 @@ def finding_text(row) -> str:
     return str(check)
 
 
-def event_findings(controller_events, report_day, config, lead_days: int = LEAD_DAYS) -> pd.DataFrame:
+def event_findings(controller_events, report_day, config, as_of=None, lead_days: int = LEAD_DAYS) -> pd.DataFrame:
     """The switched-on checks' findings of the report day (COLUMNS), every signal in one query. controller_events: a
     DataFrame or DuckDB relation (DeviceId, TimeStamp, EventId, Parameter) with event_ids(config) over the report day, and
-    the lead_days before it where there are any."""
+    the lead_days before it where there are any. as_of: where the data ends, when before the end of the report day (a run
+    on today so far): a period still on ends there."""
     checks = switched_on(config)
     if controller_events is None or not checks or report_day is None:
         return pd.DataFrame(columns=COLUMNS)
     start = pd.Timestamp(report_day).normalize()
     rows = query_table(controller_events, findings_sql(checks, start, start + pd.Timedelta(days=1),
-                                                       start - pd.Timedelta(days=lead_days)))
+                                                       start - pd.Timedelta(days=lead_days), as_of))
     if rows.empty:
         return pd.DataFrame(columns=COLUMNS)
     rows = rows.reindex(columns=['d', 'chk', 'num', 'n', 'total', 't_first', 't_last', 'secs', 'longest', 'advances',
-                                 'still_on', 'from_before'])
+                                 'still_on'])
     out = pd.DataFrame({
-        'DeviceId': rows['d'].astype(str), 'Check': rows['chk'], 'Grade': REVIEW, 'Number': rows['num'],
+        'DeviceId': rows['d'].astype(str), 'Check': rows['chk'], 'Grade': REVIEW, 'Date': start, 'Number': rows['num'],
         'Start': rows['t_first'], 'End': rows['t_last'], 'Count': rows['n'].astype(int), 'Total': rows['total'],
         'Seconds': rows['secs'], 'LongestSeconds': rows['longest'], 'Advances': rows['advances'],
         'StillOn': rows['still_on'].map(lambda v: bool(v) if _known(v) else False),
-        'FromBefore': rows['from_before'].map(lambda v: bool(v) if _known(v) else False),
     })
     out['Text'] = [finding_text(row) for _, row in out.iterrows()]
     return out[COLUMNS].reset_index(drop=True)

@@ -1419,7 +1419,7 @@ class ReportGenerator:
         event_findings = None
         if event_checks:
             log_message("Checking controller events...", 1, verbosity)
-            event_findings = controller_event_checks.event_findings(controller_events, events_day, self.config)
+            event_findings = controller_event_checks.event_findings(controller_events, events_day, self.config, as_of)
         log_message(
             f"Processed controller alarms. Shape: {alarm_alerts.shape}",
             1,

@@ -664,7 +664,7 @@ def _controller_event_problems(frame) -> list:
     if frame is None or frame.empty:
         return []
     problems = []
-    rows = frame.assign(DeviceId=frame['DeviceId'].astype(str), _held=False, Date=pd.to_datetime(frame['End']).dt.normalize())
+    rows = frame.assign(DeviceId=frame['DeviceId'].astype(str), _held=False)    # Date: the report day
     for device, group in rows.groupby('DeviceId', sort=False):
         lines = []
         for _, row in group.sort_values('Start', na_position='first').iterrows():
