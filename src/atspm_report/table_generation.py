@@ -1136,6 +1136,11 @@ def _format_clearance_details(row):
             f"{_format_timestamp(row.get('RepresentativeLongTime'))})"
         )
 
+    limit = pd.to_numeric(row.get('MaxSeconds'), errors='coerce')
+    if pd.notna(limit):
+        # clearance_max_enabled: the usual duration is over the MUTCD maximum
+        clauses.insert(0, f"usually {_format_seconds(row.get('MedianDuration'))}, over {_format_seconds(limit)} maximum")
+
     if clauses:
         return f"{details[0]}, " + ", ".join(clauses)
     return details[0]

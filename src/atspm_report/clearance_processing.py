@@ -50,6 +50,15 @@ DEFAULT_OVERLAP_MISSING_RED_TOLERANCE_SECONDS = 0.2
 DEFAULT_OVERLAP_RED_COVERAGE_MIN = 0.95
 INVALID_NEIGHBOR_MIN_DURATION_SECONDS = 6.0
 MIDNIGHT_EXCLUSION_SECONDS = 60
+# MUTCD (2009, 4D.26, Guidance): a yellow change interval should last 3 to 6 s, and a red clearance interval should not
+# exceed 6 s except to clear a one-lane, two-way facility or an exceptionally wide intersection. With
+# clearance_max_enabled, a phase yellow or red whose usual duration (its median, the programmed value) is over these is
+# told. Single intervals are not judged against them: red may vary (red extension), and a long single yellow is
+# already told against its median.
+DEFAULT_YELLOW_MAX_SECONDS = 6.0
+DEFAULT_RED_MAX_SECONDS = 6.0
+# The column a clearance_max_enabled run adds: the maximum the usual duration is over, NaN when it is not.
+MAX_SECONDS_COLUMN = "MaxSeconds"
 # datetime64 units, coarsest to finest.
 _TIME_UNITS = ["s", "ms", "us", "ns"]
 
@@ -264,8 +273,15 @@ def process_clearance_intervals(
     overlap_fixed_within = float(config.get("overlap_fixed_within_seconds", 2.0))
     overlap_fixed_ratio = float(config.get("overlap_fixed_within_ratio", 0.95))
 
+    max_enabled = bool(config.get("clearance_max_enabled", False))
+    # Phase movements only: an overlap yellow with a median over 6 s is not fixed timing and is skipped below.
+    max_seconds = ({
+        "Yellow": float(config.get("clearance_yellow_max_seconds", DEFAULT_YELLOW_MAX_SECONDS)),
+        "Red": float(config.get("clearance_red_max_seconds", DEFAULT_RED_MAX_SECONDS)),
+    } if max_enabled else {})
+
     group_cols = ["DeviceId", "EventClass", "EventValue"]
-    df = _movements_that_can_alert(df, group_cols, yellow_min, red_min, tolerance)
+    df = _movements_that_can_alert(df, group_cols, yellow_min, red_min, tolerance, max_seconds)
     if df.empty:
         return _empty_alerts()
     # Whether each interval overlaps a stop-time interval depends on that
@@ -323,11 +339,16 @@ def process_clearance_intervals(
 
         short_count = int(short_mask.sum())
         long_count = int(long_mask.sum())
-        if short_count == 0 and long_count == 0:
+        limit = max_seconds.get(str(event_class))
+        over_max = limit is not None and median_duration > limit + tolerance + FLOAT_EPSILON
+        if short_count == 0 and long_count == 0 and not over_max:
             continue
 
-        bad_times = group.loc[flagged_mask, "StartTime"]
+        bad_times = group.loc[flagged_mask, "StartTime"] if bool(flagged_mask.any()) else group["StartTime"]
         alert_date = pd.to_datetime(bad_times.max()).normalize()
+        max_abs_delta = float(abs_deltas[flagged_mask].max()) if bool(flagged_mask.any()) else 0.0
+        if over_max:
+            max_abs_delta = max(max_abs_delta, median_duration - limit)
 
         short_row = _representative_row(group, abs_deltas, short_mask)
         long_row = _representative_row(group, abs_deltas, long_mask)
@@ -339,7 +360,7 @@ def process_clearance_intervals(
             "Date": alert_date,
             "MedianDuration": median_duration,
             "SampleCount": int(len(group)),
-            "MaxAbsDelta": float(abs_deltas[flagged_mask].max()),
+            "MaxAbsDelta": max_abs_delta,
             "ShortCount": short_count,
             "LongCount": long_count,
             "AvgSignedDeviation": float(deltas.mean()) if len(deltas) else np.nan,
@@ -347,12 +368,14 @@ def process_clearance_intervals(
             "RepresentativeShortTime": _row_value(short_row, "StartTime"),
             "RepresentativeLongDuration": _row_value(long_row, "Duration"),
             "RepresentativeLongTime": _row_value(long_row, "StartTime"),
+            MAX_SECONDS_COLUMN: limit if over_max else np.nan,
         })
 
+    columns = CLEARANCE_ALERT_COLUMNS + ([MAX_SECONDS_COLUMN] if max_enabled else [])
     if not alert_rows:
-        return _empty_alerts()
+        return pd.DataFrame(columns=columns)
 
-    return pd.DataFrame(alert_rows).reindex(columns=CLEARANCE_ALERT_COLUMNS)
+    return pd.DataFrame(alert_rows).reindex(columns=columns)
 
 
 def _movements_that_can_alert(
@@ -361,11 +384,13 @@ def _movements_that_can_alert(
     yellow_min: float,
     red_min: float,
     tolerance: float,
+    max_seconds: Optional[dict] = None,
 ) -> pd.DataFrame:
     """Keep the movements with an interval the alert loop could flag.
 
     A movement alerts only on an interval under the minimum or, for yellow, off
-    its median by more than the tolerance. Nearly all movements have neither, so
+    its median by more than the tolerance, or (max_seconds: EventClass -> the
+    most its median may be) on a median over its maximum. Nearly all movements have none, so
     they are found at once and dropped rather than run through the loop. The
     bounds are a hair looser than the loop's, so a borderline movement is kept
     and the loop has the final say.
@@ -383,6 +408,8 @@ def _movements_that_can_alert(
             | ((durations - medians).abs() > tolerance + FLOAT_EPSILON - slack)
         ))
     )
+    for event_class, limit in (max_seconds or {}).items():
+        candidate = candidate | ((classes == event_class) & (medians > limit + tolerance + FLOAT_EPSILON - slack))
     keep = candidate.groupby([clearance_rows[col] for col in group_cols], sort=False).transform("any")
     return clearance_rows[keep.astype(bool)]
 

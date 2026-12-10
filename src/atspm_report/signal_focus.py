@@ -547,8 +547,11 @@ def _clearance_problems(frame) -> list:
         return []
     problems = []
     samples = pd.to_numeric(frame['SampleCount'], errors='coerce').clip(lower=1)
+    # clearance_max_enabled: a usual duration over the MUTCD maximum is long on every sample.
+    over_max = (pd.to_numeric(frame['MaxSeconds'], errors='coerce').notna() if 'MaxSeconds' in frame
+                else pd.Series(False, index=frame.index))
     rated = frame.assign(_short=pd.to_numeric(frame['ShortCount'], errors='coerce').fillna(0) / samples,
-                         _long=pd.to_numeric(frame['LongCount'], errors='coerce').fillna(0) / samples)
+                         _long=(pd.to_numeric(frame['LongCount'], errors='coerce').fillna(0) / samples).where(~over_max, 1.0))
     for device, group in rated.groupby('DeviceId', sort=False):
         ordered = group.sort_values(['_short', '_long'], ascending=False)
         lines = []
@@ -557,6 +560,8 @@ def _clearance_problems(frame) -> list:
             samples_here = max(int(row['SampleCount']), 1)
             share = lambda count: 'under 1%' if count / samples_here < 0.01 else f"{count / samples_here:.0%}"
             words = [f"{word} in {count} of {samples_here} samples ({share(count)})" for count, word in ((short, 'short'), (long, 'long')) if count]
+            if over_max[position]:
+                words.insert(0, f"usually {float(row['MedianDuration']):.1f} s, over {float(row['MaxSeconds']):.1f} s maximum")
             lines.append(_line(f"{_upper_first(_movement(row))} {' and '.join(words)}", rows=ordered.loc[[position]]))
         severity = clearance_severity(ordered['_short'].max(), ordered['_long'].max())
         problems.append(_problem(device, CLEARANCE, severity, 1, lines, group))

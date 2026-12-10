@@ -4,6 +4,7 @@
 
 ### Added
 
+- **Clearance over the MUTCD maximum** (`clearance_max_enabled`, off by default; `clearance_yellow_max_seconds` / `clearance_red_max_seconds`, 6 s each): a phase yellow or red clearance whose usual duration (its median on the report day) is over 6 s is told in the clearance table ("usually 6.5s, over 6.0s maximum", new column `MaxSeconds`). Single intervals are not judged against it, so red may still vary.
 - **Everything a report found** is now in `generate()`'s result, not only what the PDF printed: `held_back_alerts` (each alert type's repeats held back by suppression, with `OngoingSince`), `coordination_alerts_all` (before the per-region listing), `insight_waiting` (every new Timing Insight), `problem_information` (lane closures, timing plan changes, set-up issues) and `email_listing` (which signals and groups each emailed report printed), so a caller can export every issue, not just the emailed ones.
 
 - **Lasting rise in delay per vehicle** (`delay_change_enabled`, off by default; `measure_checks.delay_change_alerts`, alert type `delay_change`): the same changepoint method on one value per phase, period of the day (0-6, 6-10, 10-15, 15-19, 19-24 h) and day, hours an advance zone faulted left out; a rise of 5 s and half or more over the week before that held for the week after, told 9 days later, one row per phase naming the hours.

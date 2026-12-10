@@ -317,6 +317,7 @@ Pass a plain dict; every key has a default.
 | `maxout_cusum_threshold` / `maxout_zscore_threshold` / `maxout_percent_threshold` / `maxout_min_services` | `0.25` / `4.0` / `0.2` / `30` | Phase termination thresholds, all must be exceeded |
 | `maxout_drain_enabled` / `maxout_drain_per_hour` / `maxout_drain_threshold` | `True` / `0.1` / `1.0` | A flagged max-out day must still be high at its end: hour by hour, max outs above that hour's usual share add up, less the drain each hour, and must end above the threshold, so a spike that went back to normal is not reported |
 | `clearance_yellow_min_seconds` / `clearance_red_min_seconds` / `clearance_tolerance_seconds` | `3.5` / `0.5` / `0.1` | Clearance interval limits |
+| `clearance_max_enabled` + `clearance_yellow_max_seconds` / `clearance_red_max_seconds` | `False`, `6.0` / `6.0` | Also alert a phase yellow or red clearance whose usual duration (median) is over the MUTCD maximum (2009 MUTCD 4D.26 guidance). Single intervals are not judged against it: red may vary |
 | `overlap_dual_indications_enabled` + `overlap_dual_indication_phases` | `False`, `[]` | Phase green concurrent with same-numbered overlap yellow/red. Never suppressed |
 | `general_phase_conflicts_enabled` | `False` | Standard conflicting phases both green |
 | `overlap_conflicts_enabled` + `overlap_conflict_numbers` | `False`, `[]` | Phase/overlap conflicts for the listed overlaps |

@@ -699,6 +699,11 @@ class ReportGenerator:
             - clearance_stop_event_classes (list[str]): Timeline event classes used by filter_stoptime. Default: Stop Time Input, Preempt
             - clearance_flash_event_classes (list[str]): Flash classes whose surroundings are excluded. Default: every flash class (see alarm_processing.FLASH_EVENT_CLASSES)
             - clearance_flash_cushion_seconds (float): Seconds either side of a flash alarm to exclude. Default: 600
+            - clearance_max_enabled (bool): Also alert a phase yellow or red clearance whose usual duration (its median on
+              the report day) is over the MUTCD maximum (2009 MUTCD 4D.26, guidance: yellow 3 to 6 s, red clearance not over
+              6 s). Single intervals are not judged against it: red may vary. Adds MaxSeconds to the clearance alerts.
+              Default: False
+            - clearance_yellow_max_seconds / clearance_red_max_seconds (float): Those maximums. Defaults: 6.0, 6.0
             - overlap_missing_red_tolerance_seconds (float): How close an overlap yellow must land to
               the yellow median plus the red median before it is discarded as a missing Overlap Red
               begin event rather than reported as long. Default: 0.2
@@ -832,6 +837,10 @@ class ReportGenerator:
             'clearance_stop_event_classes': ['Stop Time Input', 'Preempt'],
             'clearance_flash_event_classes': list(FLASH_EVENT_CLASSES),
             'clearance_flash_cushion_seconds': 600,
+            # A phase yellow or red whose usual duration is over the MUTCD maximum. Off until approved.
+            'clearance_max_enabled': False,
+            'clearance_yellow_max_seconds': 6.0,
+            'clearance_red_max_seconds': 6.0,
             'overlap_missing_red_tolerance_seconds': 0.2,
             'overlap_dual_indications_enabled': False,
             'overlap_dual_indication_phases': [],
