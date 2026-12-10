@@ -171,7 +171,7 @@ def load_inputs(con, report_date, *, signals: pd.DataFrame, config: Optional[dic
     if not today_so_far:    # its days are atspm-detector's whole-day checks
         data.update(_detector_health_inputs(con, t, report_end, detector_health_days, detector_config, timezone))
     for name, query in {
-        'split_failures': f'SELECT TimeStamp, DeviceId, Phase, Split_Failure, Cycles, Green_Occupancy, Red_Occupancy FROM "{t["split_failures"]}"',
+        'split_failures': f'SELECT TimeStamp, DeviceId, Phase, Split_Failure, Cycles, Green_Time, Green_Occupancy, Red_Occupancy FROM "{t["split_failures"]}"',
         'arrival_on_green': f'SELECT TimeStamp, DeviceId, Phase, Total_Actuations, Percent_AOG FROM "{t["platoon_ratio"]}"',
         'platoon_ratio': f'SELECT TimeStamp, DeviceId, Phase, Total_Actuations, Green_Actuations, Green_Seconds FROM "{t["platoon_ratio"]}"',
         'approach_delay': f'SELECT TimeStamp, DeviceId, Phase, Delay_Seconds, Queued_Delay_Seconds, Queue_Delay_Seconds FROM "{t["approach_delay"]}"',

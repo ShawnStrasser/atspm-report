@@ -77,3 +77,15 @@ def test_a_report_run_saves_its_state_and_an_analytics_run_does_not():
     # state round trip: the next report reads what the last one saved
     state = connection.load_state(con)
     assert {k for k, v in state['past_alerts'].items() if not v.empty} == {t[len('past_alerts_'):] for t in filed}
+
+
+def test_split_failures_are_read_with_their_green_time():
+    # Timing Insights needs Green_Time: without it a report with timing_insights_enabled failed whole (2026-12-09)
+    con, signals, latest, frames = _database()
+    report_day = latest - pd.Timedelta(days=1)
+    con.execute("""CREATE TABLE split_failures AS SELECT ?::TIMESTAMP AS TimeStamp, 1 AS DeviceId, 2 AS Phase,
+                   1 AS Split_Failure, 10 AS Cycles, 32.5 AS Green_Time, 0.9 AS Green_Occupancy, 0.8 AS Red_Occupancy""",
+                [report_day + pd.Timedelta(hours=8)])
+    inputs = connection.load_inputs(con, report_day, signals=signals, config=CONFIG)
+    rows = inputs['split_failures'].df()
+    assert 'Green_Time' in rows.columns and rows['Green_Time'].tolist() == [32.5]
