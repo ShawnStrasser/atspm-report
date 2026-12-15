@@ -23,17 +23,33 @@ def _cusum_columns(columns):
     raise ValueError("Unknown data format for CUSUM analysis")
 
 
-def cusum(df: TableLike, k_value=0.5, forgetfulness=2) -> pd.DataFrame:
+# Sustained alerts (maxout_sustained_enabled, missing_data_sustained_enabled): the daily tests take a phase's average and
+# standard deviation over every day, the bad ones too, so a fault first judged on its third day cannot reach the z score
+# limits (21 days with 3 bad ones: 2.4 at most). Here both come from the days before the latest SUSTAINED_GAP_DAYS, and
+# the same tests also need the day at SUSTAINED_LIMITS or worse: (this share or more, usually this share or less).
+SUSTAINED_GAP_DAYS = 7
+SUSTAINED_MIN_DAYS = 5      # earlier days the average needs
+SUSTAINED_LIMITS = {'Percent MaxOut': (0.9, 0.5), 'MissingData': (0.5, 0.25)}
+
+
+def cusum(df: TableLike, k_value=0.5, forgetfulness=2, baseline_gap_days=0) -> pd.DataFrame:
     """Calculate CUSUM statistics for anomaly detection.
 
     Adds _MinDate, _MaxDate, _Average and _StdDev (per DeviceId, or per
     DeviceId/Phase for max outs) and the CUSUM column: a date-weighted sum of the
     positive shift above average + k standard deviations over the trailing 7 days.
+    baseline_gap_days: leave the newest days of the data out of _Average and _StdDev,
+    which are then NULL with under SUSTAINED_MIN_DAYS days left.
     """
     column, cusum_column_name, groups = _cusum_columns(columns(df))
     col = quote(column)
     keys = ', '.join(groups)
     on = ' AND '.join(f't.{g} = g.{g}' for g in groups)
+    base = ''
+    enough = 'TRUE'
+    if baseline_gap_days:
+        base = f"FILTER (WHERE Date <= (SELECT MAX(Date) FROM t) - INTERVAL {int(baseline_gap_days)} DAY)"
+        enough = f"COUNT({col}) {base} >= {SUSTAINED_MIN_DAYS}"
     window = (f"PARTITION BY {keys} ORDER BY Date "
               "RANGE BETWEEN INTERVAL 6 DAY PRECEDING AND CURRENT ROW")
     return run_sql(f"""
@@ -44,8 +60,8 @@ def cusum(df: TableLike, k_value=0.5, forgetfulness=2) -> pd.DataFrame:
                 SELECT {keys},
                     MIN(Date) AS _MinDate,
                     MAX(Date) AS _MaxDate,
-                    AVG({col}) AS _Average,
-                    STDDEV_SAMP({col}) AS _StdDev
+                    CASE WHEN {enough} THEN AVG({col}) {base} END AS _Average,
+                    CASE WHEN {enough} THEN STDDEV_SAMP({col}) {base} END AS _StdDev
                 FROM t
                 GROUP BY {keys}
             ) AS g ON {on}
@@ -148,13 +164,27 @@ def drain_maxout_alerts(alerts: pd.DataFrame, terminations: TableLike, drain_per
 DEFAULT_ALERT_RECENCY_DAYS = 0
 
 
+def add_sustained_alerts(alerts: pd.DataFrame, sustained: pd.DataFrame) -> pd.DataFrame:
+    """alerts plus the sustained ones (alert(sustained=True)) of the signals or phases it does not have."""
+    if alerts.empty or sustained.empty:
+        return sustained if alerts.empty else alerts
+    keys = [key for key in ('DeviceId', 'Phase') if key in alerts.columns]
+    have = pd.MultiIndex.from_frame(alerts[keys])
+    added = sustained[~pd.MultiIndex.from_frame(sustained[keys]).isin(have)]
+    if added.empty:
+        return alerts
+    return pd.concat([alerts, added], ignore_index=True).sort_values(keys + ['Date'], kind='stable', ignore_index=True)
+
+
 def alert(table: TableLike, maxout_thresholds: dict = None,
-          recency_days: int = DEFAULT_ALERT_RECENCY_DAYS) -> pd.DataFrame:
+          recency_days: int = DEFAULT_ALERT_RECENCY_DAYS, sustained: bool = False) -> pd.DataFrame:
     """Generate alerts based on CUSUM analysis results (the output of cusum()).
 
     maxout_thresholds overrides MAXOUT_ALERT_DEFAULTS for phase terminations; the
     missing-data conditions are unaffected. recency_days is how far
     back from the newest data an alert may have occurred and still be reported.
+    sustained (max outs and missing data, on cusum(baseline_gap_days=SUSTAINED_GAP_DAYS)):
+    a day must also be at SUSTAINED_LIMITS.
     Returns every row of each DeviceId (or DeviceId/Phase) that alerted recently
     enough, with z_score, Alert (0/1) and days_from_max added.
     """
@@ -186,6 +216,9 @@ def alert(table: TableLike, maxout_thresholds: dict = None,
         params = {}
     else:
         raise ValueError("Unknown data format for alert generation")
+    if sustained:
+        condition += " AND ({col} >= $sustained_now) AND (_Average <= $sustained_usual)"
+        params['sustained_now'], params['sustained_usual'] = SUSTAINED_LIMITS[column]
 
     col, cusum_col = quote(column), quote(cusum_column_name)
     condition = condition.format(cusum=cusum_col, col=col)

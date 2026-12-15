@@ -283,18 +283,19 @@ def _judged(counts, presses) -> pd.DataFrame:
 
 def _dead_detector_inputs(con, t, ids, window_start, report_end, judged, detector_config, timezone) -> Dict[str, pd.DataFrame]:
     """generate()'s dead_detector_inputs: each vehicle detector's last count (LastCount: the end of its last 15-minute
-    bin with a count) over the DEAD_DETECTOR_LOOKBACK_DAYS before the health window, for those the check did not judge
-    (no count since before the window) and, given detector_config, that are configured; and the has_data of their
+    bin with a count; DailyCount: its average count on the days it counted) over the
+    DEAD_DETECTOR_LOOKBACK_DAYS before the health window, for those the check did not judge (no count since before the window) and, given detector_config, that are configured; and the has_data of their
     signals and the terminations of their phases, from dead_detectors.NORMAL_DAYS before each signal's earliest such
     count to the report day's end. Empty frames when there is none."""
     out = {'last_counts': pd.DataFrame({'DeviceId': pd.Series(dtype=object), 'Detector': pd.Series(dtype='int64'),
-                                        'LastCount': pd.Series(dtype='datetime64[ns]')}),
+                                        'LastCount': pd.Series(dtype='datetime64[ns]'), 'DailyCount': pd.Series(dtype='float64')}),
            'terminations': pd.DataFrame({'TimeStamp': pd.Series(dtype='datetime64[ns]'), 'DeviceId': pd.Series(dtype=object),
                                          'Phase': pd.Series(dtype='int64'), 'PerformanceMeasure': pd.Series(dtype=object),
                                          'Total': pd.Series(dtype='float64')}),
            'has_data': pd.DataFrame({'TimeStamp': pd.Series(dtype='datetime64[ns]'), 'DeviceId': pd.Series(dtype=object)})}
     marks = ', '.join('?' * len(ids))
-    last = _frame(con, f'SELECT DeviceId, Detector, max(TimeStamp) + INTERVAL 15 MINUTE AS LastCount FROM "{t["actuations"]}" '
+    last = _frame(con, f'SELECT DeviceId, Detector, max(TimeStamp) + INTERVAL 15 MINUTE AS LastCount, '
+                       f'sum(Total) / count(DISTINCT CAST(TimeStamp AS DATE)) AS DailyCount FROM "{t["actuations"]}" '
                        f'WHERE TimeStamp >= ? AND TimeStamp < ? AND Total > 0 AND DeviceId IN ({marks}) GROUP BY ALL',
                   [window_start - timedelta(days=DEAD_DETECTOR_LOOKBACK_DAYS), window_start, *ids], timezone)
     if last is None:

@@ -156,3 +156,19 @@ def test_a_dead_detector_whose_phase_runs_to_its_max_keeps_alerting():
     assert 'dead_detector_inputs' not in connection.load_inputs(con, pd.Timestamp('2026-12-07').date(), signals=signals,
                                                                 config=plain, detector_config=detectors)
     assert 'Det 5' not in detector_lines(plain)
+
+def test_a_dead_detector_that_never_alerted_is_carried_with_carry_unalerted_dead_detectors():
+    # 2B552, 11/13: died between two reports' windows, so atspm-detector never judged it and it never alerted
+    con, signals, detectors = _dead_detector_database()
+    con.execute("DELETE FROM detector_health_findings WHERE TimeStamp < '2026-12-08'")
+
+    def detector_lines(run_config):
+        connection.run(con, pd.Timestamp('2026-12-07').date(), signals=signals, config=run_config, detector_config=detectors,
+                       save=False)
+        rows = con.execute("SELECT Lines FROM atspm_report.signal_problems WHERE ReportDate = '2026-12-07' "
+                           "AND Category = 'Detectors'").df()
+        return ' '.join(rows['Lines'])
+
+    config = {**CONFIG, 'carry_dead_detectors': True, 'hide_resolved_faults': True}
+    assert 'Det 5' not in detector_lines({**config, 'carry_unalerted_dead_detectors': False})
+    assert 'Det 5 silent' in detector_lines({**config, 'carry_unalerted_dead_detectors': True})

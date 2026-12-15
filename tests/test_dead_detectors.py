@@ -19,7 +19,7 @@ def _terminations(rows):
                          for device, phase, day, measure, total in rows for h in range(24)])
 
 
-def _case(phases_today, phases_normal, detectors, past_days_ago=3, judged=()):
+def _case(phases_today, phases_normal, detectors, past_days_ago=3, judged=(), need_alert=True, daily=100.0):
     days = list(pd.date_range('2026-11-16', '2026-12-07'))
     normal_days = [d for d in days if d < LAST.normalize()]
     rows = [('dev-a', ph, d, m, n) for d in normal_days for ph, m, n in phases_normal]
@@ -27,10 +27,14 @@ def _case(phases_today, phases_normal, detectors, past_days_ago=3, judged=()):
     info = pd.DataFrame({'DeviceId': 'dev-a', 'Detector': [det for det, _ in detectors],
                          'Phase': [float(ph) for _, ph in detectors], 'Function': 'Presence', 'Lanes': 1.0})
     past = pd.DataFrame({'DeviceId': 'dev-a', 'DetectorType': 'Vehicle', 'Detector': [det for det, _ in detectors],
-                         'Issue': 'fault', 'Date': DAY - pd.Timedelta(days=past_days_ago)})
+                         'Issue': 'fault', 'Date': DAY - pd.Timedelta(days=past_days_ago or 0)})
     status = pd.DataFrame({'DeviceId': 'dev-a', 'DetectorType': 'Vehicle', 'Detector': [2, *judged]})
-    last = pd.DataFrame({'DeviceId': 'dev-a', 'Detector': [det for det, _ in detectors], 'LastCount': LAST})
-    return carried_dead_detectors(past, status, info, _terminations(rows), _has_data(['dev-a'], days), last, DAY)
+    last = pd.DataFrame({'DeviceId': 'dev-a', 'Detector': [det for det, _ in detectors], 'LastCount': LAST,
+                         'DailyCount': daily})
+    if past_days_ago is None:
+        past = None
+    return carried_dead_detectors(past, status, info, _terminations(rows), _has_data(['dev-a'], days), last, DAY,
+                                  need_alert=need_alert)
 
 
 def test_phase_on_max_recall_is_carried_and_one_running_as_usual_is_not():
@@ -70,3 +74,15 @@ def test_phase_already_on_recall_judged_detector_and_old_alert_are_not_carried()
     assert _case([(1, 'MaxOut', 70)], [(1, 'GapOut', 2)], [(1, 1)], judged=(1,)).empty  # atspm-detector judged it
     assert _case([(1, 'MaxOut', 70)], [(1, 'GapOut', 2)], [(1, 1)], past_days_ago=9).empty  # no alert since its last count
     assert len(_case([(1, 'MaxOut', 70)], [(1, 'GapOut', 2)], [(1, 1)], past_days_ago=8)) == 1  # alerted the day it died
+
+
+def test_a_detector_that_never_alerted_is_carried_only_without_need_alert():
+    # 2B552 11/13: died between two reports' windows, so atspm-detector never judged it.
+    case = ([(1, 'MaxOut', 70)], [(1, 'GapOut', 2)], [(1, 1)])
+    assert _case(*case, past_days_ago=None).empty
+    assert list(_case(*case, past_days_ago=None, need_alert=False)['Detector']) == [1]
+    assert list(_case(*case, past_days_ago=9, need_alert=False)['Detector']) == [1]           # an alert of an earlier fault
+    assert _case(*case, past_days_ago=None, need_alert=False, daily=19.0).empty               # hardly ever counted
+    assert len(_case(*case, past_days_ago=3, need_alert=False, daily=19.0)) == 1              # alerted: as without it
+    assert _case(*case, past_days_ago=None, need_alert=False, judged=(1,)).empty              # atspm-detector judged it
+    assert _case([(1, 'GapOut', 2)], [(1, 'GapOut', 2)], [(1, 1)], past_days_ago=None, need_alert=False).empty

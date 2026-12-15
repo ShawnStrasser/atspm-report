@@ -17,7 +17,7 @@ from .data_processing import (
     trim_findings_to_stop,
 )
 from .statistical_analysis import (
-    cusum, alert, drain_maxout_alerts, MAXOUT_ALERT_DEFAULTS, MAXOUT_DRAIN_DEFAULTS, DEFAULT_ALERT_RECENCY_DAYS,
+    cusum, alert, add_sustained_alerts, drain_maxout_alerts, SUSTAINED_GAP_DAYS, MAXOUT_ALERT_DEFAULTS, MAXOUT_DRAIN_DEFAULTS, DEFAULT_ALERT_RECENCY_DAYS,
 )
 from .visualization import create_atspm_detector_health_plots, create_device_plots, create_phase_skip_plots, create_preempt_plots
 from .focus_overview import (
@@ -285,6 +285,8 @@ TODAY_SO_FAR_OFF = {
     timing_insights.CONFIG_SWITCH: False,
     **{switch: False for switch in timing_insights.CHECK_SWITCHES.values()},
     'preempt_false_calls_enabled': False,
+    'maxout_sustained_enabled': False,
+    'missing_data_sustained_enabled': False,
 }
 TODAY_SO_FAR_PREEMPTS = (DIRECTION_STUCK, DIRECTION_LONG_HOLD)
 
@@ -685,6 +687,12 @@ class ReportGenerator:
               running total of max outs above that hour's usual share, less maxout_drain_per_hour each hour, must end
               above maxout_drain_threshold, so a spike that went back to normal is not reported. Default: True
             - maxout_drain_per_hour / maxout_drain_threshold: Defaults: 0.1, 1.0
+            - maxout_sustained_enabled (bool): Also alert a phase by the same max-out tests with the latest 7 days left
+              out of its average and standard deviation, when it maxed out on 90 % or more that day and usually on 50 %
+              or less, so a fault already some days old when first judged is told
+              (statistical_analysis.SUSTAINED_LIMITS). Default: True (on since 2026-12-14)
+            - missing_data_sustained_enabled (bool): The same for missing data: 50 % or more missing that day, usually
+              25 % or less. Default: True (on since 2026-12-14)
             - alert_retention_weeks (int): Weeks to retain alert history. Default: 104
             - figures_per_device (int): Plots per device in report. Default: 3
             - ongoing_figures (int): Charts per Ongoing Issues table and report, for its first rows. Default: None
@@ -837,11 +845,16 @@ class ReportGenerator:
             # purpose.
             # Needs atspm_detector_status and dead_detector_inputs.
             'carry_dead_detectors': False,
+            # Carry one that never alerted too (it died between two reports' windows). On since 2026-12-14 (user).
+            'carry_unalerted_dead_detectors': True,
             # A lasting change in delay per vehicle, split failures or platoon ratio is told only while the latest day of
             # data is still nearer the new level (measure_checks._still_changed; user, 2026-12-09). Not in a today-so-far run.
             'measure_changes_still_on': False,
             **MAXOUT_ALERT_DEFAULTS,
             **MAXOUT_DRAIN_DEFAULTS,
+            # Max outs and missing data already some days old when first judged. On since 2026-12-14 (user).
+            'maxout_sustained_enabled': True,
+            'missing_data_sustained_enabled': True,
             'alert_retention_weeks': 104,
             'figures_per_device': 3,
             # Charts per Ongoing Issues table and report; None: figures_per_device. Preempt charts and coordination groups of
@@ -1096,7 +1109,8 @@ class ReportGenerator:
                 off detector_counts, which only reach over the health window.
             dead_detector_inputs: For carry_dead_detectors: 'last_counts' (DeviceId,
                 Detector, LastCount: the end of each detector's last 15-minute bin with a
-                count), and 'terminations' and 'has_data' reaching back before those
+                count; for carry_unalerted_dead_detectors also DailyCount: its average
+                count on the days it counted), and 'terminations' and 'has_data' reaching back before those
                 counts (a detector dead for weeks is judged against the weeks before it
                 died), at least for the signals with a detector silent since before the
                 health window.
@@ -1316,15 +1330,19 @@ class ReportGenerator:
             log_message(f"Processed max out data. Shape: {_get_shape_str(maxout_daily)}", 1, verbosity)
             
             log_message("Calculating CUSUM statistics for maxout...", 1, verbosity)
-            t = cusum(maxout_daily, k_value=1)
-            new_alerts['maxout'] = alert(
-                t, self._maxout_thresholds(), self.config['alert_recency_days']
-            )
-            if self.config['maxout_drain_enabled']:
-                new_alerts['maxout'] = drain_maxout_alerts(
-                    new_alerts['maxout'], terminations, self.config['maxout_drain_per_hour'],
-                    self.config['maxout_drain_threshold'], self.config['alert_recency_days'],
-                    hours=24 if day_end is None else int(day_end // pd.Timedelta(hours=1)))
+            def maxout_alerts(sustained=False):
+                found = alert(cusum(maxout_daily, k_value=1, baseline_gap_days=SUSTAINED_GAP_DAYS if sustained else 0),
+                              self._maxout_thresholds(), self.config['alert_recency_days'], sustained=sustained)
+                if self.config['maxout_drain_enabled']:
+                    found = drain_maxout_alerts(
+                        found, terminations, self.config['maxout_drain_per_hour'],
+                        self.config['maxout_drain_threshold'], self.config['alert_recency_days'],
+                        hours=24 if day_end is None else int(day_end // pd.Timedelta(hours=1)))
+                return found
+
+            new_alerts['maxout'] = maxout_alerts()
+            if self.config['maxout_sustained_enabled']:
+                new_alerts['maxout'] = add_sustained_alerts(new_alerts['maxout'], maxout_alerts(sustained=True))
         else:
             new_alerts['maxout'] = pd.DataFrame()
             hourly_data['maxout_hourly'] = pd.DataFrame()
@@ -1369,6 +1387,10 @@ class ReportGenerator:
             new_alerts['missing_data'] = alert(
                 t_missing_data, recency_days=self.config['alert_recency_days']
             )
+            if self.config['missing_data_sustained_enabled']:
+                new_alerts['missing_data'] = add_sustained_alerts(new_alerts['missing_data'], alert(
+                    cusum(missing_data_filtered, k_value=1, baseline_gap_days=SUSTAINED_GAP_DAYS),
+                    recency_days=self.config['alert_recency_days'], sustained=True))
             new_alerts['system_outages'] = system_outages
             # What the report shows of them, hour by hour: where in time the data went missing. The alerts stay daily.
             hourly_data['missing_hourly'] = missing_data_by_hour(has_data, data_stopped_at)
@@ -1566,7 +1588,8 @@ class ReportGenerator:
                 raise ValueError("carry_dead_detectors needs atspm_detector_status and dead_detector_inputs")
             carried = carried_dead_detectors(past_alerts.get(ATSPM_DETECTOR_HEALTH), atspm_detector_status, atspm_info,
                                              dead_detector_inputs['terminations'], dead_detector_inputs['has_data'],
-                                             dead_detector_inputs['last_counts'], report_day)
+                                             dead_detector_inputs['last_counts'], report_day,
+                                             need_alert=not self.config['carry_unalerted_dead_detectors'])
             log_message(f"Carrying {len(carried)} dead detectors whose phase runs to its limit or is not served", 1, verbosity)
             if not carried.empty:
                 atspm_detector_findings = pd.concat([_to_pandas(atspm_detector_findings), carried[ATSPM_FINDING_COLUMNS]],

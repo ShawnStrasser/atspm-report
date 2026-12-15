@@ -6,7 +6,9 @@ detector whose phase then ran to its limit every time (max recall: the controlle
 no longer served is a fault still going on (user, 2026-12-10), so it gets a finding of its own here:
 
 - atspm-detector did not judge it this run, and it has counted nothing since before the window;
-- it alerted as a fault on or after the day of its last count, before the report day: the alert for this death;
+- it alerted as a fault on or after the day of its last count, before the report day: the alert for this death. With
+  carry_unalerted_dead_detectors (need_alert=False) one that never did is carried too, if it counted MIN_DAILY_COUNTS or
+  more on an average day it counted: one that dies between two reports' windows is never judged (2B552, 2026-11-13);
 - on the report day its phase either ran to max out or force off on MAX_RECALL_SHARE or more of its greens, against at most
   NORMAL_SHARE_LIMIT on its normal days, or got LOST_RATIO or less of its normal greens.
 
@@ -36,6 +38,7 @@ MIN_NORMAL_DAYS = 3
 NORMAL_DAYS = 14
 MIN_NORMAL_COVER = 0.8
 MIN_DAY_BINS = 48
+MIN_DAILY_COUNTS = 20
 CARRY_COLUMNS = FINDING_COLUMNS + ['Phase', 'Tier', 'ImpactText']
 LIMIT_MEASURES = ('MaxOut', 'ForceOff')
 GREEN_MEASURES = ('GapOut', 'MaxOut', 'ForceOff')
@@ -50,32 +53,40 @@ def _sql_in(values) -> str:
 
 
 def carried_dead_detectors(past_alerts: pd.DataFrame, judged: pd.DataFrame, info: pd.DataFrame, terminations: TableLike,
-                           has_data: TableLike, last_counts: pd.DataFrame, report_day, window_days: int = 3) -> pd.DataFrame:
+                           has_data: TableLike, last_counts: pd.DataFrame, report_day, window_days: int = 3,
+                           need_alert: bool = True) -> pd.DataFrame:
     """Findings for the dead detectors to carry (CARRY_COLUMNS: FINDING_COLUMNS, then Phase, Tier, ImpactText). `past_alerts`: the health check's alert history
     (DeviceId, DetectorType, Detector, Issue, Date); `judged`: atspm-detector's status table of this run; `info`:
-    detector_info(); `last_counts`: DeviceId, Detector, LastCount (end of the last 15-minute bin with a count)."""
+    detector_info(); `last_counts`: DeviceId, Detector, LastCount (end of the last 15-minute bin with a count) and
+    DailyCount (average count of the days it counted; read only with need_alert=False, which also carries detectors
+    that never alerted)."""
     empty = pd.DataFrame(columns=CARRY_COLUMNS)
-    if past_alerts is None or past_alerts.empty or info is None or info.empty:
+    no_past = past_alerts is None or past_alerts.empty
+    if (no_past and need_alert) or info is None or info.empty:
         return empty
     day = pd.Timestamp(report_day).normalize()
     window_start = day - pd.Timedelta(days=window_days - 1)
     keys = ['DeviceId', 'Detector']
 
-    past = past_alerts.copy()
+    past = pd.DataFrame(columns=keys + ['Issue', 'Date']) if no_past else past_alerts.copy()
     past['Date'] = pd.to_datetime(past['Date']).dt.normalize()
     kind = past['DetectorType'] if 'DetectorType' in past else VEHICLE
     past = past[(kind == VEHICLE) & (past['Issue'] == FAULT_ISSUE) & (past['Date'] < day)]
-    candidates = (past[keys].astype({'DeviceId': str}).astype({'Detector': int}).assign(Alerted=past['Date'].values)
-                  .groupby(keys, as_index=False)['Alerted'].max())
+    alerted = (past[keys].astype({'DeviceId': str}).astype({'Detector': int}).assign(Alerted=past['Date'].values)
+               .groupby(keys, as_index=False)['Alerted'].max())
+    last = last_counts[keys + ['LastCount'] + ([] if need_alert else ['DailyCount'])].astype({'DeviceId': str}).astype({'Detector': int})
+    candidates = last.merge(alerted, on=keys, how='inner' if need_alert else 'left').sort_values(keys, ignore_index=True)
     seen = judged[judged['DetectorType'] == VEHICLE][keys].astype({'DeviceId': str}).astype({'Detector': int})
     candidates = candidates.merge(seen.drop_duplicates().assign(_j=True), on=keys, how='left')
     candidates = candidates[candidates['_j'].isna()].drop(columns='_j')
-    last = last_counts[keys + ['LastCount']].astype({'DeviceId': str}).astype({'Detector': int})
-    candidates = candidates.merge(last, on=keys).merge(
+    candidates = candidates.merge(
         info[['DeviceId', 'Detector', 'Phase', 'Function']].astype({'DeviceId': str}), on=keys)
     candidates['LastDay'] = pd.to_datetime(candidates['LastCount']).dt.normalize()
-    candidates = candidates[(pd.to_datetime(candidates['LastCount']) <= window_start) & candidates['Phase'].notna()
-                            & (candidates['Alerted'] >= candidates['LastDay'])].drop(columns='Alerted')
+    told = candidates['Alerted'] >= candidates['LastDay']
+    if not need_alert:
+        told |= candidates['DailyCount'] >= MIN_DAILY_COUNTS
+    candidates = candidates[(pd.to_datetime(candidates['LastCount']) <= window_start) & candidates['Phase'].notna() & told]
+    candidates = candidates.drop(columns=['Alerted', 'DailyCount'], errors='ignore')
     if candidates.empty:
         return empty
     candidates['Phase'] = candidates['Phase'].astype(int)
