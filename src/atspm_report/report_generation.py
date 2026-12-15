@@ -166,13 +166,15 @@ ATSPM_DATA_TABLE = 'Data Only - not Affecting Operations'
 
 
 def _atspm_detector_health_rows(alerts, signals_df, statuses, region, max_rows, story_header, detector_type=VEHICLE,
-                                hourly_counts=None, ped_hourly_counts=None, expected_counts=None, impact=None, max_signals=0):
+                                hourly_counts=None, ped_hourly_counts=None, expected_counts=None, ped_expected_counts=None, impact=None,
+                                max_signals=0):
     if alerts is None or alerts.empty or signals_df is None:
         return pd.DataFrame(), 0
     return prepare_atspm_detector_health_table(
         alerts, signals_df, statuses, region=region, max_rows=max_rows,
         story_header=story_header, detector_type=detector_type, hourly_counts=hourly_counts,
-        ped_hourly_counts=ped_hourly_counts, expected_counts=expected_counts, impact=impact, max_signals=max_signals,
+        ped_hourly_counts=ped_hourly_counts, expected_counts=expected_counts, ped_expected_counts=ped_expected_counts,
+        impact=impact, max_signals=max_signals,
     )
 
 
@@ -652,6 +654,7 @@ def _generate_pdf_report(
         atspm_detector_hourly: Optional[Dict[tuple, list]] = None,
         atspm_detector_expected: Optional[Dict[tuple, list]] = None,
         atspm_ped_hourly: Optional[Dict[tuple, list]] = None,
+        atspm_ped_expected: Optional[Dict[tuple, list]] = None,
         table_row_limits: Optional[Dict[str, int]] = None,
         joke_index: int = None,
         custom_logo_path: str = None,
@@ -726,6 +729,7 @@ def _generate_pdf_report(
         atspm_detector_expected: {(DeviceId, Detector): usual actuations per hour, or for a count judged against its
             phase mates what their traffic gives}, a thin line behind the sparkline
         atspm_ped_hourly: {(DeviceId, input): presses per hour}, the same for ped buttons
+        atspm_ped_expected: {(DeviceId, input): usual presses per hour}, their thin line
         table_row_limits: Table -> its own row limit instead of max_table_rows. Keys: 'detector_faults',
             'lane_closure', 'timing_plan', 'ped_faults', 'ped_setup', and 'ongoing' for every Ongoing table
         atspm_detector_health_df: Detector health alerts from atspm-detector after
@@ -1344,6 +1348,7 @@ def _generate_pdf_report(
         region_atspm_fault_rows, total_atspm_faults = _atspm_detector_health_rows(
             atspm_detector_health_df, signals_df, FAULT_STATUSES, region, fault_limit, 'What Is Wrong', fault_type,
             hourly_counts=atspm_detector_hourly, expected_counts=atspm_detector_expected, ped_hourly_counts=atspm_ped_hourly,
+            ped_expected_counts=atspm_ped_expected,
         )
         region_atspm_closure_rows, total_atspm_closures = _atspm_detector_health_rows(
             atspm_detector_health_df, signals_df, ('lane_closure',), region, closure_limit, 'What Happened',
@@ -1359,6 +1364,7 @@ def _generate_pdf_report(
             ongoing_atspm_health, signals_df, FAULT_STATUSES, region, ongoing_fault_limit, 'What Is Wrong',
             None if ongoing_ranked_together else VEHICLE,
             hourly_counts=atspm_detector_hourly, expected_counts=atspm_detector_expected, ped_hourly_counts=atspm_ped_hourly,
+            ped_expected_counts=atspm_ped_expected,
         )
         total_atspm_faults_ongoing = _waiting_total(
             ongoing_waiting, ATSPM_DETECTOR_HEALTH, total_atspm_faults_ongoing,
@@ -1372,8 +1378,8 @@ def _generate_pdf_report(
             for title, impact in ((ATSPM_HARM_TABLE, True), (ATSPM_DATA_TABLE, False)):
                 rows, total = _atspm_detector_health_rows(
                     alerts, signals_df, FAULT_STATUSES, region, limit, 'What Is Wrong', None, hourly_counts=atspm_detector_hourly,
-                    expected_counts=atspm_detector_expected, ped_hourly_counts=atspm_ped_hourly, impact=impact,
-                    max_signals=0 if impact else data_only_signals)
+                    expected_counts=atspm_detector_expected, ped_hourly_counts=atspm_ped_hourly,
+                    ped_expected_counts=atspm_ped_expected, impact=impact, max_signals=0 if impact else data_only_signals)
                 total = _waiting_total(waiting, ATSPM_DETECTOR_HEALTH, total, lambda frame: _atspm_detector_health_rows(
                     frame, signals_df, FAULT_STATUSES, region, 1, 'What Is Wrong', None, impact=impact))
                 parts.append((title, rows, total))
@@ -1464,16 +1470,16 @@ def _generate_pdf_report(
         ped_setup_limit = table_row_limits.get('ped_setup', max_table_rows)
         region_ped_fault_rows, total_ped_faults = (pd.DataFrame(), 0) if ranked_together else _atspm_detector_health_rows(
             atspm_detector_health_df, signals_df, FAULT_STATUSES, region, ped_fault_limit, 'What Is Wrong', PED,
-            hourly_counts=atspm_ped_hourly,
+            hourly_counts=atspm_ped_hourly, expected_counts=atspm_ped_expected,
         )
         region_ped_setup_rows, total_ped_setup = _atspm_detector_health_rows(
             atspm_detector_health_df, signals_df, ('config_issue',), region, ped_setup_limit, 'What Happened', PED,
-            hourly_counts=atspm_ped_hourly,
+            hourly_counts=atspm_ped_hourly, expected_counts=atspm_ped_expected,
         )
         region_ped_fault_ongoing_rows, total_ped_faults_ongoing = (pd.DataFrame(), 0) if ongoing_ranked_together else _atspm_detector_health_rows(
             ongoing_atspm_health, signals_df, FAULT_STATUSES, region, min(ped_fault_limit, rotated_limit) if rotated_limit > 0 else 0,
             'What Is Wrong', PED,
-            hourly_counts=atspm_ped_hourly,
+            hourly_counts=atspm_ped_hourly, expected_counts=atspm_ped_expected,
         )
         if not ongoing_ranked_together:
             total_ped_faults_ongoing = _waiting_total(

@@ -333,8 +333,8 @@ SPARKLINE_MARGIN = 0.1
 # The usual counts behind a health sparkline's actual ones: seen on white and on the grey bands, and no rival to the blue.
 SPARKLINE_EXPECTED_COLOR = '#808080'
 SPARKLINE_EXPECTED_WIDTH = 0.6
-SPARKLINE_EXPECTED_NOTE = ("The grey line in a sparkline is the detector's usual count for that hour; for a count compared "
-                           "with the other detectors of its phase, it is what their traffic gives.")
+SPARKLINE_EXPECTED_NOTE = ("The grey line in a sparkline is the detector's or button's usual count for that hour; for a "
+                           "count compared with the other detectors of its phase, it is what their traffic gives.")
 MAXOUT_EXPECTED_NOTE = "The grey line in a sparkline is the phase's usual max out share for that hour."
 MAXOUT_HOURLY_HEADER = 'Hourly Max Out'
 
@@ -1427,6 +1427,7 @@ def prepare_atspm_detector_health_table(
     hourly_counts=None,
     ped_hourly_counts=None,
     expected_counts=None,
+    ped_expected_counts=None,
     impact=None,
     max_signals=0,
 ):
@@ -1437,8 +1438,8 @@ def prepare_atspm_detector_health_table(
     and when (see health_story). detector_type picks vehicle detectors (column Det,
     'Det 22, Ph8 Count, 1 lane'), ped buttons (column Button, 'Button 4, Ph8') or, with None, both in one priority order
     (column Det). hourly_counts, {(DeviceId, Detector): counts per hour}, adds a sparkline for each row, and
-    ped_hourly_counts the same for the ped buttons of a table with both. expected_counts, in the same form, adds a vehicle detector's
-    usual counts behind its sparkline. Rows carrying the detector triage (see
+    ped_hourly_counts the same for the ped buttons of a table with both. expected_counts and ped_expected_counts, in the same
+    forms, add the usual counts behind the sparklines. Rows carrying the detector triage (see
     detector_triage) come in its order, service lost first, then harm to other phases, and get an Impact column. A signal's
     rows judged as one group, or signal-wide, tell one effect, so they read as one row.
     impact splits the faults in two tables: True keeps the faults measured to affect operations, with their Impact column;
@@ -1523,9 +1524,9 @@ def prepare_atspm_detector_health_table(
             for device, number, kind in zip(result['DeviceId'], result['Detector'], result['DetectorType'])
         ]
         output_columns = output_columns + ['Sparkline_Data']
-        if expected_counts:
+        if expected_counts or ped_expected_counts:
             result['Sparkline_Expected'] = [
-                expected_counts.get((device, int(number)), []) if kind != PED else []
+                ((ped_expected_counts or {}) if kind == PED and detector_type is None else (expected_counts or {})).get((device, int(number)), [])
                 for device, number, kind in zip(result['DeviceId'], result['Detector'], result['DetectorType'])
             ]
             output_columns = output_columns + ['Sparkline_Expected']

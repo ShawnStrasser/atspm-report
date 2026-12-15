@@ -19,6 +19,8 @@
 ### Changed
 
 - **Detector fault minutes history no longer zeroes detectors atspm-detector did not judge**: a stored detector with no events in the window got a clean day (0 minutes), and each run replaced whole dates, wiping the minutes an earlier run had found. Days are now replaced per detector, and a detector not in the run's status table keeps its stored days (`daily_minutes(judged=)`, `build_atspm_detector_health_alerts(judged=)`).
+- **A silent detector's sparkline is a flat line at 0**, not an empty cell, when it has had no rows of counts for days.
+- **Ped button sparklines draw the button's usual presses** for the hour as a grey line, as detectors do: its average on the days before the report's window (`pedestrian`'s `PedActuation`), weekdays and weekends apart.
 - **One date style on every chart**: a day is "Wed 12/2" everywhere; time axes name the day at every midnight (a one-day chart too, so the Signal Focus overview now shows its date) with hours between, and charts by time of day name their days under the axis ("Weekdays Tue 11/24 – Wed 12/2"), never in the title.
 - **Normal range is the middle 96%** (2nd to 98th percentile) wherever one is drawn: Signal Focus panels and lane-closure greens (`focus_overview.NORMAL_SHARE` 0.96), the detector fault charts' band (now labelled "normal range") and the preempt call-length band.
 - **Max out table sparklines cover the last 3 days** instead of 7 (`MAXOUT_SPARKLINE_DAYS`); the max out charts under the table still show 7.

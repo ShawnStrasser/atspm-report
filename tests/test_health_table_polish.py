@@ -9,7 +9,7 @@ from reportlab.lib.styles import getSampleStyleSheet
 from reportlab.platypus import Image
 
 from atspm_report.atspm_detector_health import build_atspm_detector_health_alerts, detector_info
-from atspm_report.generator import _hourly_actuations
+from atspm_report.generator import _hourly_actuations, _silent_by_hour, _usual_presses
 from atspm_report.health_story import detector_label, health_story
 from atspm_report.table_generation import (
     SPARKLINE_WIDTH, TABLE_AVAILABLE_WIDTH, _sparkline_png, create_reportlab_table, prepare_atspm_detector_health_table,
@@ -93,6 +93,46 @@ def test_hourly_actuations_add_up_and_leave_hours_without_data_empty():
     series = _hourly_actuations(counts, start, start + pd.Timedelta(hours=4))[('dev-a', 3)]
     assert series[0] == 10 and series[2] == 0 and pd.isna(series[1]) and pd.isna(series[3]) and len(series) == 4
     assert _hourly_actuations(counts.head(0), start, start + pd.Timedelta(hours=4)) == {}
+
+
+def test_a_silent_detector_without_rows_is_a_flat_line_not_an_empty_cell():
+    start = pd.Timestamp('2026-10-20')
+    flat = _silent_by_hour([('dev-a', 2)], start, start + pd.Timedelta(hours=24))[('dev-a', 2)]
+    assert flat == [0.0] * 24
+    stopped = _silent_by_hour([('dev-a', 2)], start, start + pd.Timedelta(hours=24), stop=start + pd.Timedelta(hours=20))[('dev-a', 2)]
+    assert stopped[:20] == [0.0] * 20 and all(pd.isna(value) for value in stopped[20:])
+    assert len(_painted_rows(_sparkline_png(flat, 1.0, 0.25, '#1f77b4'))[1]) > 0
+    assert len(_painted_rows(_sparkline_png([], 1.0, 0.25, '#1f77b4'))[1]) == 0
+
+
+def test_usual_presses_average_the_days_before_with_days_without_a_press_as_zero():
+    start = pd.Timestamp('2026-10-20')    # a Tuesday
+    days = pd.date_range('2026-10-06', '2026-10-19')
+    weekdays = [day for day in days if day.dayofweek < 5]
+    pedestrian = pd.DataFrame({
+        'TimeStamp': [day + pd.Timedelta(hours=8, minutes=15) for day in weekdays[:5]] + [start + pd.Timedelta(hours=9)],
+        'DeviceId': 'dev-a', 'Phase': 4, 'PedServices': 1, 'PedActuation': [4] * 5 + [99]})
+    reported = pd.DataFrame({'DeviceId': 'dev-a', 'Date': days})
+    end = start + pd.Timedelta(hours=24)
+    usual = _usual_presses(pedestrian, ['dev-a'], start, end, reported, stop=start + pd.Timedelta(hours=20))[('dev-a', 4)]
+    assert usual[8] == 2.0 and usual[9] == 0 and pd.isna(usual[20]) and len(usual) == 24    # 20 presses over 10 weekdays
+    assert _usual_presses(pedestrian, ['dev-a'], start, end, reported.tail(3)) == {}
+    assert _usual_presses(None, ['dev-a'], start, end) == {}
+
+
+def test_a_button_row_has_its_usual_presses_behind_its_sparkline():
+    findings = pd.DataFrame([_finding('dev-a', 4, '2026-10-20 06:00', '2026-10-20 10:00', 'stuck on', 0.9,
+                                      'stuck ON: held 4 h through 80 walks (limit 5 min, 3 walks, or 3 min through 2 walks)',
+                                      kind='Ped')])
+    alerts, _ = build_atspm_detector_health_alerts(findings, report_date='2026-10-20')
+    device = str(alerts['DeviceId'].iloc[0])
+    both, _ = prepare_atspm_detector_health_table(
+        alerts, SIGNALS, ('bad',), detector_type=None, hourly_counts={(device, 4): [7, 7]}, expected_counts={(device, 4): [9, 9]},
+        ped_hourly_counts={(device, 4): [1, 2]}, ped_expected_counts={(device, 4): [3, 3]})
+    assert both['Sparkline_Data'].iloc[0] == [1, 2] and both['Sparkline_Expected'].iloc[0] == [3, 3]
+    alone, _ = prepare_atspm_detector_health_table(
+        alerts, SIGNALS, ('bad',), detector_type='Ped', hourly_counts={(device, 4): [1, 2]}, expected_counts={(device, 4): [3, 3]})
+    assert alone['Sparkline_Expected'].iloc[0] == [3, 3]
 
 
 def _chart():

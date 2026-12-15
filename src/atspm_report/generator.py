@@ -383,6 +383,18 @@ def _hourly_actuations(counts: Optional[pd.DataFrame], start, end, fill=None) ->
     return {(str(device), int(detector)): values.tolist() for (device, detector), values in by_hour.iterrows()}
 
 
+def _silent_by_hour(pairs: list, start, end, missing_hourly: Optional[pd.DataFrame] = None, stop=None) -> dict:
+    """{(DeviceId, Detector): 0 for each hour from start to end} for detectors without a row of counts: atspm stops writing a
+    silent detector's zero rows after some days. Hours the signal sent no data, and those from stop, stay empty."""
+    silent = {}
+    for device, detector in pairs:
+        line = count_by_hour(pd.Series(dtype=float, index=pd.DatetimeIndex([])), start, end, missing_hourly, device)
+        if stop is not None:
+            line[line.index >= stop] = np.nan
+        silent[(device, detector)] = line.tolist()
+    return silent
+
+
 def _usual_by_hour(usual: Optional[pd.DataFrame], devices: list, start, end, stop=None) -> dict:
     """{(DeviceId, Detector): what the detector usually counts in each hour from start to end}, from detector_usual_counts, for the
     health sparklines. Left out for a detector with under USUAL_MIN_SAMPLES samples of a typical quarter hour; empty past the data's end."""
@@ -404,6 +416,41 @@ def _usual_by_hour(usual: Optional[pd.DataFrame], devices: list, start, end, sto
         expected[(device, int(detector))] = [
             float('nan') if stop is not None and hour >= stop else table.get((hour.day_of_week >= 5, hour.hour), float('nan'))
             for hour in hours]
+    return expected
+
+
+def _usual_presses(pedestrian: Optional[TableLike], devices: list, start, end, reported: Optional[pd.DataFrame] = None, stop=None) -> dict:
+    """{(DeviceId, input): what the button is usually pressed in each hour from start to end}, weekdays and weekends apart, for
+    the ped sparklines: its average presses in that hour on the days before start its signal reported data (reported,
+    _reported_days; without it, the days with a pedestrian row). pedestrian holds a row only for a press or a walk, so a day
+    without one counts as 0. Its Phase is the ped input. Left out for a button without a press on those days or whose signal has
+    under USUAL_MIN_SAMPLES of them; empty past the data's end."""
+    if _is_empty(pedestrian) or not devices:
+        return {}
+    ids = ', '.join("'" + device.replace("'", "''") + "'" for device in devices)
+    presses = query_table(pedestrian, f"""
+        SELECT CAST(DeviceId AS VARCHAR) AS DeviceId, CAST(Phase AS INTEGER) AS Detector, CAST(TimeStamp AS DATE) AS Date,
+               hour(TimeStamp) AS Hour, sum(PedActuation) AS Total
+        FROM raw WHERE TimeStamp < TIMESTAMP '{pd.Timestamp(start)}' AND CAST(DeviceId AS VARCHAR) IN ({ids}) GROUP BY ALL""")
+    if presses.empty:
+        return {}
+    presses['Date'] = pd.to_datetime(presses['Date'])
+    days = (presses if reported is None else reported)[['DeviceId', 'Date']].drop_duplicates()
+    days = days.assign(DeviceId=days['DeviceId'].astype(str), Date=pd.to_datetime(days['Date']))
+    days = days[(days['Date'] < pd.Timestamp(start)) & (days['Date'] >= presses['Date'].min())]
+    days_of = {device: set(one) for device, one in days.groupby('DeviceId')['Date']}
+    hours = pd.date_range(start, end, freq='h', inclusive='left')
+    expected = {}
+    for (device, number), mine in presses.groupby(['DeviceId', 'Detector']):
+        known = days_of.get(device, set())
+        mine = mine[mine['Date'].isin(known)]
+        if len(known) < USUAL_MIN_SAMPLES or not mine['Total'].sum() > 0:
+            continue
+        kinds = {weekend: sum((day.dayofweek >= 5) == weekend for day in known) for weekend in (False, True)}
+        totals = mine.groupby([mine['Date'].dt.dayofweek >= 5, 'Hour'])['Total'].sum().to_dict()
+        expected[(device, int(number))] = [
+            float('nan') if (stop is not None and hour >= stop) or not kinds[hour.dayofweek >= 5]
+            else float(totals.get((hour.dayofweek >= 5, hour.hour), 0)) / kinds[hour.dayofweek >= 5] for hour in hours]
     return expected
 
 
@@ -1025,7 +1072,7 @@ class ReportGenerator:
                 outage as missed or stuck calls, so it should span the preempt calls.
             pedestrian: Pedestrian phase data with columns:
                 TimeStamp, DeviceId, Phase, PedServices, PedActuation. Read by the detector
-                triage and the ped button charts (walks); it raises no alerts of its own.
+                triage, the ped button charts (walks) and their sparklines' usual presses; it raises no alerts of its own.
             phase_wait: Phase wait data with columns:
                 TimeStamp, DeviceId, Phase, AvgPhaseWait, MaxPhaseWait, TotalSkips
             coordination_agg: Coordination aggregation data with columns:
@@ -2003,13 +2050,21 @@ class ReportGenerator:
             devices = sorted(set(devices).union(*focus_hidden.values()))
             chart_counts = _window_counts(detector_counts, devices, *atspm_window)
         atspm_detector_hourly = _hourly_actuations(chart_counts, *atspm_window) if chart_counts is not None else {}
+        charted_pairs = sorted({(str(device), int(detector)) for frame in charted_frames
+                                for device, detector in zip(frame['DeviceId'], frame['Detector'])})
         atspm_detector_expected = _usual_by_hour(
             _to_pandas(detector_usual_counts) if not _is_empty(detector_usual_counts) else None,
-            sorted({device for device, _ in atspm_detector_hourly}), *(atspm_window or (None, None)), stop=data_stopped_at)
+            sorted({device for device, _ in atspm_detector_hourly} | {device for device, _ in charted_pairs}),
+            *(atspm_window or (None, None)), stop=data_stopped_at)
         # A count judged against its phase mates: the grey line is what their traffic gives.
         atspm_detector_expected.update(_phase_mate_expected(
             atspm_detector_hourly, [final_alerts.get(ATSPM_DETECTOR_HEALTH), ongoing_alerts.get(ATSPM_DETECTOR_HEALTH)],
             atspm_info, *(atspm_window or (None, None)), stop=data_stopped_at))
+        # A listed detector without a row of counts is silent: a flat line at 0, not an empty cell.
+        if chart_counts is not None:
+            atspm_detector_hourly.update(_silent_by_hour(
+                [pair for pair in charted_pairs if pair not in atspm_detector_hourly], *atspm_window,
+                hourly_data.get('missing_hourly'), data_stopped_at))
 
         # Ped charts and sparklines read the presses and walks of the signals with a flagged or set-up button.
         ped_rows = [frame for frame in (final_alerts[ATSPM_DETECTOR_HEALTH], ongoing_alerts.get(ATSPM_DETECTOR_HEALTH))
@@ -2017,7 +2072,7 @@ class ReportGenerator:
         ped_rows = pd.concat(ped_rows, ignore_index=True) if ped_rows else pd.DataFrame()
         if not ped_rows.empty:
             ped_rows = ped_rows[ped_rows['DetectorType'] == ATSPM_PED]
-        atspm_ped_hourly, ped_services = {}, None
+        atspm_ped_hourly, atspm_ped_expected, ped_services = {}, {}, None
         ped_inputs_table = _to_pandas(atspm_ped_inputs)
         # Greens by hour of the Signal Focus signals and the signals with a flagged button, from far enough back for the
         # overview's normal range: the overview's max outs and greens, and the ped charts' cycles.
@@ -2061,6 +2116,7 @@ class ReportGenerator:
             hours = len(pd.date_range(*atspm_window, freq='h', inclusive='left'))
             for key in zip(ped_rows['DeviceId'].astype(str), ped_rows['Detector'].astype(int)):
                 atspm_ped_hourly.setdefault(key, [0.0] * hours)    # no row for a button nobody pressed
+            atspm_ped_expected = _usual_presses(pedestrian, ped_devices, *atspm_window, _reported_days(has_data), data_stopped_at)
             if not _is_empty(pedestrian):
                 ped_services = _window_services(pedestrian, ped_devices, *atspm_window)
 
@@ -2144,6 +2200,7 @@ class ReportGenerator:
             atspm_detector_hourly=atspm_detector_hourly,
             atspm_detector_expected=atspm_detector_expected,
             atspm_ped_hourly=atspm_ped_hourly,
+            atspm_ped_expected=atspm_ped_expected,
             table_row_limits=self.config['table_row_limits'],
             atspm_detector_health_figures=atspm_detector_health_figures,
             ongoing_atspm_detector_health_figures=ongoing_atspm_detector_health_figures,
