@@ -309,7 +309,7 @@ def process_clearance_intervals(
             within_ratio = float((durations.sub(median_duration).abs() <= overlap_fixed_within).mean())
             if median_duration > overlap_fixed_median_max or within_ratio < overlap_fixed_ratio:
                 continue
-            usual = usual_durations(durations)
+            usual = usual_durations(durations, yellow_min - tolerance)
             if len(usual) == 2:
                 first, second = ((durations - value).abs() for value in usual)
                 expected = pd.Series(np.where(first <= second, usual[0], usual[1]), index=group.index)
@@ -389,12 +389,12 @@ def process_clearance_intervals(
     return pd.DataFrame(alert_rows).reindex(columns=columns)
 
 
-def usual_durations(durations) -> list:
+def usual_durations(durations, least: float = 0.0) -> list:
     """The usual lengths of an overlap's yellow: the most common one, and a second if it keeps coming back.
 
     A flashing yellow arrow overlap can end with one yellow after its protected green and another when it ends with
     the opposing through, so two lengths are normal. The second is a length (to 0.1 s) seen SECOND_USUAL_MIN_COUNT
-    times or more and in SECOND_USUAL_MIN_SHARE or more of the samples."""
+    times or more and in SECOND_USUAL_MIN_SHARE or more of the samples, and never one under least (the minimum yellow)."""
     counts = pd.Series(durations).astype(float).round(1).value_counts()
     if counts.empty:
         return []
@@ -404,7 +404,7 @@ def usual_durations(durations) -> list:
     for value, count in counts.iloc[1:].items():
         if count < SECOND_USUAL_MIN_COUNT or count < SECOND_USUAL_MIN_SHARE * total:
             break
-        if abs(value - first) > SECOND_USUAL_MIN_GAP:
+        if abs(value - first) > SECOND_USUAL_MIN_GAP and value >= least - FLOAT_EPSILON:
             return [first, float(value)]
     return [first]
 
