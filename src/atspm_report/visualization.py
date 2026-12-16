@@ -1238,14 +1238,14 @@ def _closed_hours(alerts: 'pd.DataFrame', hours: 'pd.DatetimeIndex') -> 'np.ndar
 
 def _served_words(phase: int, greens: 'pd.Series', band: 'pd.DataFrame') -> str:
     """Whether a closed phase kept being served in its closed hours: its greens then against its normal range. It stopped
-    when it got LOST_RATIO of the middle of its normal range or less (detector_triage's phase stopped serving)."""
+    when it got no green; LOST_RATIO of the middle of its normal range or less is told as served less."""
     hours, got = len(greens), int(greens.sum())
     spell = f"{got} green{'s' if got != 1 else ''} in {'that hour' if hours == 1 else f'those {hours} hours'}"
     if band['lo'].isna().any() or band['hi'].isna().any():
         return f"Phase {phase} got {spell}"
     lo, hi = int(round(band['lo'].sum())), int(round(band['hi'].sum()))
-    stopped = got <= LOST_RATIO * (lo + hi) / 2
-    return f"Phase {phase} {'stopped being served' if stopped else 'kept being served'} while closed: {spell}, usually {lo}-{hi}"
+    low = got <= LOST_RATIO * (lo + hi) / 2
+    return f"Phase {phase} {'stopped being served' if low and not got else 'was served less' if low else 'kept being served'} while closed: {spell}, usually {lo}-{hi}"
 
 
 def _atspm_phase_groups(alerts: 'pd.DataFrame', info: 'pd.DataFrame') -> 'pd.DataFrame':

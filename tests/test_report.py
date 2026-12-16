@@ -616,6 +616,27 @@ class TestClearanceIntervals(unittest.TestCase):
         self.assertEqual(overlap_yellow.iloc[0]['SampleCount'], 40)
         self.assertEqual(overlap_yellow.iloc[0]['ShortCount'], 1)
 
+    def test_an_overlap_may_have_two_usual_yellows(self):
+        """A flashing yellow arrow ends with 3.5 s after its protected green and 4.0 s with the opposing through."""
+        timeline = self._with_preceding_overlap_green(self._timeline(
+            [4.0] * 60 + [3.5] * 20, event_class="Overlap Yellow", event_value=3))
+        self.assertTrue(process_clearance_intervals(timeline).empty)
+
+    def test_an_overlap_yellow_off_both_its_usual_lengths_is_still_reported(self):
+        timeline = self._with_preceding_overlap_green(self._timeline(
+            [4.0] * 60 + [3.5] * 20 + [2.1, 5.2], event_class="Overlap Yellow", event_value=3))
+        alert = process_clearance_intervals(timeline).iloc[0]
+        self.assertEqual((alert['ShortCount'], alert['LongCount']), (1, 1))
+
+    def test_a_few_odd_overlap_yellows_are_not_a_second_usual_length(self):
+        timeline = self._with_preceding_overlap_green(self._timeline(
+            [4.5] * 60 + [4.0] * 3, event_class="Overlap Yellow", event_value=3))
+        self.assertEqual(process_clearance_intervals(timeline).iloc[0]['ShortCount'], 3)
+
+    def test_a_phase_yellow_keeps_one_usual_length(self):
+        alert = process_clearance_intervals(self._timeline([4.0] * 60 + [3.5] * 20)).iloc[0]
+        self.assertEqual(alert['ShortCount'], 20)
+
     def test_hard_minimum_uses_point_one_second_tolerance(self):
         allowed = self._timeline([3.5, 3.5, 3.5, 3.4])
         self.assertTrue(process_clearance_intervals(allowed).empty)

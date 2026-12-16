@@ -42,6 +42,7 @@ from typing import Optional
 import duckdb
 import json
 import math
+import re
 
 import numpy as np
 import pandas as pd
@@ -119,7 +120,9 @@ SILENT_MIN_DAY_BINS = 80
 
 SERVICE_LOST, OTHER_PHASES, DATA_ONLY, NOT_MEASURED = 'Service lost', 'Harm to other phases', 'Data only', 'Not measured'
 # How the report says it: a phase that stopped being served is the most urgent problem it tells (user, 2026-11-23).
+# Only of a phase that got no green at all; one that got a few is SERVED_LESS_WORDS (user, 2026-12-15).
 SERVICE_LOST_WORDS = 'Phase stopped serving'
+SERVED_LESS_WORDS = 'Phase served less'
 PED_SERVICE_LOST_WORDS = 'Walks stopped serving'
 URGENT_COLOUR = '#c4302b'
 TIER_ORDER = {SERVICE_LOST: 1, OTHER_PHASES: 2, DATA_ONLY: 3, NOT_MEASURED: 3}
@@ -612,7 +615,10 @@ def _impact_facts(row: pd.Series, phases: pd.DataFrame, delay: Optional[dict] = 
             return [{'text': f"{where} walks stopped: {_plain(row['Walks'])} {during}, usually {_plain(row['NormalWalks'])}",
                      'chart': 'ped', 'phases': known}]
         got = _plain(row['Services'])
-        return [{'text': f"{where} stopped being served: {got} green{'' if got == '1' else 's'} {during}, usually {_plain(row['NormalServices'])}",
+        # Stopped only when it got no green at all; else how often it was served (user, 2026-12-15).
+        told = (f"{where} stopped being served: 0 greens {during}" if got == '0' else
+                f"{where} served {'once' if got == '1' else got + ' times'} {during}")
+        return [{'text': f"{told}, usually {_plain(row['NormalServices'])}",
                  'chart': 'green', 'phases': known}]
     if tier != OTHER_PHASES:
         return []
@@ -720,6 +726,10 @@ def _tiers(rows: pd.DataFrame, phases: pd.DataFrame, days: float, daily: pd.Data
         else:
             lost = ((wkn >= LOST_PED_MIN_NORMAL_WALKS and walks <= LOST_PED_RATIO * wkn and walks < wkmin)
                     or (row['Kind'] == 'Ped silent' and wkn >= 1 and walks <= LOST_PED_RATIO * wkn))
+        # An input stuck on calls its phase all the time: fewer greens then are longer ones, so a phase that was served
+        # at all has not lost service (Texas & Broadmoor, 2025-01-08: 1 green against 24, 43 min of green against 25).
+        if vehicle and row['Kind'] == 'Stuck on' and services > 0:
+            lost = False
         if lost:
             tier = SERVICE_LOST
         if own_ratio <= LOST_RATIO and other_ratio <= LOST_RATIO:
@@ -943,7 +953,8 @@ def impact_label(row) -> str:
     if tier == NOT_MEASURED:
         return text
     if tier == SERVICE_LOST:   # the most urgent: the phase is not being served (its walks, for a ped button)
-        words = PED_SERVICE_LOST_WORDS if row.get('DetectorType') == PED else SERVICE_LOST_WORDS
+        words = (PED_SERVICE_LOST_WORDS if row.get('DetectorType') == PED else
+                 SERVICE_LOST_WORDS if re.search(r'\bgot 0 greens\b', text) else SERVED_LESS_WORDS)
         return f"<font color='{URGENT_COLOUR}'><b>{words}.</b></font> {text}"
     return f"<b>{tier}.</b> {text}"
 

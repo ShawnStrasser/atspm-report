@@ -62,6 +62,11 @@ MAX_SECONDS_COLUMN = "MaxSeconds"
 # datetime64 units, coarsest to finest.
 _TIME_UNITS = ["s", "ms", "us", "ns"]
 
+# An overlap's second usual yellow (usual_durations): seen this many times, in this share of the samples, this far from the first.
+SECOND_USUAL_MIN_COUNT = 5
+SECOND_USUAL_MIN_SHARE = 0.01
+SECOND_USUAL_MIN_GAP = 0.25
+
 CLEARANCE_ALERT_COLUMNS = [
     "DeviceId",
     "EventClass",
@@ -297,11 +302,17 @@ def process_clearance_intervals(
         durations = group["Duration"].astype(float)
         median_duration = float(durations.median())
         is_red = "Red" in str(event_class)
+        # What each interval is judged against: the median, or for an overlap with two usual yellows the nearer one.
+        expected = median_duration
 
         if str(event_class) == "Overlap Yellow":
             within_ratio = float((durations.sub(median_duration).abs() <= overlap_fixed_within).mean())
             if median_duration > overlap_fixed_median_max or within_ratio < overlap_fixed_ratio:
                 continue
+            usual = usual_durations(durations)
+            if len(usual) == 2:
+                first, second = ((durations - value).abs() for value in usual)
+                expected = pd.Series(np.where(first <= second, usual[0], usual[1]), index=group.index)
 
         if is_red:
             # Red clearance may vary. Only values below the configured global
@@ -313,13 +324,13 @@ def process_clearance_intervals(
             short_threshold = yellow_min - tolerance
             below_min_mask = durations < (short_threshold - FLOAT_EPSILON)
             below_median_mask = (
-                (durations - median_duration < -(tolerance + FLOAT_EPSILON)) & ~below_min_mask
+                (durations - expected < -(tolerance + FLOAT_EPSILON)) & ~below_min_mask
             )
             long_mask = (
-                (durations - median_duration > (tolerance + FLOAT_EPSILON)) & ~below_min_mask
+                (durations - expected > (tolerance + FLOAT_EPSILON)) & ~below_min_mask
             )
 
-        deltas = durations - median_duration
+        deltas = durations - expected
         abs_deltas = deltas.abs()
 
         median_deviation_mask = below_median_mask | long_mask
@@ -376,6 +387,26 @@ def process_clearance_intervals(
         return pd.DataFrame(columns=columns)
 
     return pd.DataFrame(alert_rows).reindex(columns=columns)
+
+
+def usual_durations(durations) -> list:
+    """The usual lengths of an overlap's yellow: the most common one, and a second if it keeps coming back.
+
+    A flashing yellow arrow overlap can end with one yellow after its protected green and another when it ends with
+    the opposing through, so two lengths are normal. The second is a length (to 0.1 s) seen SECOND_USUAL_MIN_COUNT
+    times or more and in SECOND_USUAL_MIN_SHARE or more of the samples."""
+    counts = pd.Series(durations).astype(float).round(1).value_counts()
+    if counts.empty:
+        return []
+    counts = counts.sort_index(ascending=False).sort_values(ascending=False, kind='stable')
+    first = float(counts.index[0])
+    total = counts.sum()
+    for value, count in counts.iloc[1:].items():
+        if count < SECOND_USUAL_MIN_COUNT or count < SECOND_USUAL_MIN_SHARE * total:
+            break
+        if abs(value - first) > SECOND_USUAL_MIN_GAP:
+            return [first, float(value)]
+    return [first]
 
 
 def _movements_that_can_alert(

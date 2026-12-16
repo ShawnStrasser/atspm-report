@@ -100,6 +100,22 @@ def test_own_phase_almost_gone_is_service_lost():
     assert row.ImpactText == 'Ph2 got 0 greens against 80 normal over 4 h'
 
 
+def test_stopped_being_served_is_said_only_of_a_phase_with_no_greens():
+    silent = ('A', 5, '2026-10-27 08:00', '2026-10-27 12:00', 'silent', 0.8)
+    none = rank([silent], lambda ts, phase: (0, 0, 20.0) if in_fault(ts) and phase == 2 else (1, 4, 20.0)).iloc[0]
+    assert 'Phase 2 stopped being served: 0 greens during the fault (4 h), usually 80' in none.ImpactLines
+    assert 'Phase stopped serving.' in impact_label(none)
+    few = rank([silent], lambda ts, phase: (0, 1, 20.0) if in_fault(ts) and phase == 2 else (1, 4, 20.0)).iloc[0]
+    assert few.Tier == SERVICE_LOST and 'Phase 2 served 16 times during the fault (4 h), usually 80' in few.ImpactLines
+    assert 'Phase served less.' in impact_label(few) and 'stopped' not in impact_label(few)
+
+
+def test_an_input_stuck_on_never_costs_its_own_phase_service_while_it_is_served():
+    """The phase is called all the time: fewer greens are longer ones."""
+    row = rank([FAULT], lambda ts, phase: (0, 1, 20.0) if in_fault(ts) and phase == 2 else (1, 4, 20.0)).iloc[0]
+    assert row.Kind == 'Stuck on' and row.Tier != SERVICE_LOST
+
+
 def test_a_phase_running_longer_and_less_often_has_not_lost_service():
     row = rank([FAULT], lambda ts, phase: (1, 0, 20.0) if in_fault(ts) and phase == 2 else (1, 4, 20.0)).iloc[0]
     assert row.OwnRatio == pytest.approx(0.2) and row.Tier != SERVICE_LOST
@@ -280,7 +296,7 @@ def test_table_lists_service_lost_then_harm_then_the_rest():
     rows, total = prepare_atspm_detector_health_table(ranked, SIGNALS, ('bad',))
     assert rows['Signal'].tolist() == ['Bravo', 'Charlie', 'Alpha'] and total == 3
     assert rows.columns.tolist() == ['Signal', 'Det', 'Impact', 'What Is Wrong']
-    assert rows['Impact'].iloc[0] == "<font color='#c4302b'><b>Phase stopped serving.</b></font> Ph2 got 1 green against 14 normal over 5 h"
+    assert rows['Impact'].iloc[0] == "<font color='#c4302b'><b>Phase served less.</b></font> Ph2 got 1 green against 14 normal over 5 h"
     assert 'Ph4 20 to 73 s' in rows['Impact'].iloc[1]
     assert rows['Impact'].iloc[2] == '<b>Data only.</b> No effect on other phases over 5 h'
 
