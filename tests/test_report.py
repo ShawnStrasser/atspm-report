@@ -633,6 +633,11 @@ class TestClearanceIntervals(unittest.TestCase):
             [4.5] * 60 + [4.0] * 3, event_class="Overlap Yellow", event_value=3))
         self.assertEqual(process_clearance_intervals(timeline).iloc[0]['ShortCount'], 3)
 
+    def test_a_yellow_under_the_minimum_is_never_usual(self):
+        timeline = self._with_preceding_overlap_green(self._timeline(
+            [4.0] * 60 + [3.0] * 20, event_class="Overlap Yellow", event_value=3))
+        self.assertEqual(process_clearance_intervals(timeline).iloc[0]['ShortCount'], 20)
+
     def test_a_phase_yellow_keeps_one_usual_length(self):
         alert = process_clearance_intervals(self._timeline([4.0] * 60 + [3.5] * 20)).iloc[0]
         self.assertEqual(alert['ShortCount'], 20)
