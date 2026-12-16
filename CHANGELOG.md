@@ -18,6 +18,8 @@
 
 ### Changed
 
+- **An overlap may have two usual yellows**: a flashing yellow arrow ends with one yellow after its protected green and another with the opposing through, and the rarer of the two was told as short or long. A second length seen 5 times or more and in 1% or more of the samples is now usual too (`clearance_processing.usual_durations`). Phases keep one.
+- **"Stopped being served" only for a phase that got no green**: one that got a few is told by its count ("Phase 6 served 7 times during the fault (5 h), usually 29"; table: "Phase served less"). A detector stuck on no longer ranks its own phase as service lost while it was served: the phase is called all the time, so fewer greens are longer ones.
 - **Detector fault minutes history no longer zeroes detectors atspm-detector did not judge**: a stored detector with no events in the window got a clean day (0 minutes), and each run replaced whole dates, wiping the minutes an earlier run had found. Days are now replaced per detector, and a detector not in the run's status table keeps its stored days (`daily_minutes(judged=)`, `build_atspm_detector_health_alerts(judged=)`).
 - **A silent detector's sparkline is a flat line at 0**, not an empty cell, when it has had no rows of counts for days.
 - **Ped button sparklines draw the button's usual presses** for the hour as a grey line, as detectors do: its average on the days before the report's window (`pedestrian`'s `PedActuation`), weekdays and weekends apart.
