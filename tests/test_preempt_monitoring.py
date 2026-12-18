@@ -402,6 +402,23 @@ def test_a_preempt_rising_from_zero_above_the_range_around_it_alerts():
     assert build_preempt_alerts(history)['DeviceId'].tolist() == ['sig-1']
 
 
+def test_the_range_around_a_preempt_is_its_corridor_and_nearby_signals():
+    from atspm_report.preempt_processing import preempt_neighbours
+    signals = pd.DataFrame({'DeviceId': ['sig-1', 'sig-2', 'sig-3', 'sig-4'],
+                            'Latitude': [30.60, 30.61, 30.90, 0.0], 'Longitude': [-96.30, -96.30, -96.30, 0.0],
+                            'corridor': ['', '', 'Texas Ave', 'Texas Ave']})
+    around = preempt_neighbours(signals)
+    assert around == {'sig-1': {'sig-2'}, 'sig-2': {'sig-1'}, 'sig-3': {'sig-4'}, 'sig-4': {'sig-3'}}
+    rising = _history('sig-1', [0] * 35 + [9, 11, 8, 10, 9, 10, 9])
+    # a busy signal 20 miles away is not the range around it; one 0.7 miles away is
+    far = pd.concat([rising, _history('sig-3', [12] * 42)], ignore_index=True)
+    assert build_preempt_alerts(far, neighbours=around)['DeviceId'].tolist() == ['sig-1']
+    near = pd.concat([rising, _history('sig-2', [12] * 42)], ignore_index=True)
+    assert build_preempt_alerts(near, neighbours=around).empty
+    # a signal with no coordinates or corridor is compared with every other signal
+    assert build_preempt_alerts(far, neighbours={'sig-3': {'sig-4'}}).empty
+
+
 def test_few_quiet_days_do_not_alert():
     # Real series: about 2 a day, then five days of nothing, then back.
     counts = [2, 1, 0, 1, 5, 0, 6, 2, 1, 1, 5, 4, 0, 2, 1, 2, 0, 0, 0, 0, 0]

@@ -80,6 +80,7 @@ from .preempt_processing import (
     summarize_daily_preempts,
     update_preempt_history,
     build_section_preempt_alerts,
+    preempt_neighbours,
     rebuild_history_classes,
 )
 from .overlap_dual_indication_processing import dual_indications_frame, overlap_dual_indication_sql
@@ -1566,6 +1567,7 @@ class ReportGenerator:
         )
         preempt_alerts = build_section_preempt_alerts(
             updated_preempt_history, report_date=report_day, rail_preempts=rail_numbers,
+            neighbours=preempt_neighbours(_to_pandas(signals) if not _is_empty(signals) else None),
         )
 
         preempt_cascade_links = pd.DataFrame()

@@ -97,6 +97,9 @@ PREEMPT_DECREASE_MIN_BASELINE_PER_DAY = 1.0
 # other preempt of the agency's section this week, whichever is higher. Rising into that range is a repair (a
 # detector fixed after weeks of silence: 0 to 9.4 calls a day); only a rate above it is an alert.
 PREEMPT_LOW_BASELINE_PER_DAY = 1.0
+# "Around it": the signals on its corridor (the signals table's corridor column) and those within this many miles. A
+# signal with neither (no coordinates, no corridor) is compared with every other signal of the report.
+PREEMPT_NEAR_MILES = 2.0
 
 DIRECTION_INCREASE = 'Increase'
 DIRECTION_DECREASE = 'Decrease'
@@ -280,6 +283,7 @@ def build_preempt_alerts(
     increase_min_extra: float = PREEMPT_INCREASE_MIN_EXTRA_PER_DAY,
     decrease_max_ratio: float = PREEMPT_DECREASE_MAX_RATIO,
     decrease_min_baseline: float = PREEMPT_DECREASE_MIN_BASELINE_PER_DAY,
+    neighbours: Optional[dict] = None,
 ) -> pd.DataFrame:
     """Flag signal/preempt pairs whose recent call frequency shifted from baseline.
 
@@ -297,7 +301,9 @@ def build_preempt_alerts(
         increase: recent/day >= increase_min_ratio * mu,
                   recent/day >= mu + increase_min_extra, and P(X >= S) < max_p_value; from a baseline, or a
                   week before, under PREEMPT_LOW_BASELINE_PER_DAY also above the normal range around it (its own busiest week,
-                  or the busiest other signal's preempt this week, whichever is higher)
+                  or the busiest preempt this week of the signals around it (neighbours: {DeviceId as text: their
+                  DeviceIds as text}, preempt_neighbours), whichever is higher; every other signal where neighbours
+                  names none)
         decrease: baseline mean >= decrease_min_baseline,
                   recent/day <= decrease_max_ratio * baseline mean, and P(X <= S) < max_p_value
 
@@ -368,12 +374,15 @@ def build_preempt_alerts(
         .rename('OwnBusiest').reset_index()
     )
     summary = summary.merge(own_busiest, on=pair_cols, how='left')
-    rates = summary[['DeviceId', 'RecentPerDay']].sort_values('RecentPerDay', ascending=False)
-    top = rates.drop_duplicates('DeviceId').head(2)
+    # each signal's busiest preempt this week
+    device_rate = recent.groupby(pair_cols)['Count'].mean().groupby(level='DeviceId').max()
+    device_rate.index = device_rate.index.astype(str)
+    neighbours = neighbours or {}
 
     def busiest_other(device) -> float:
-        others = top[top['DeviceId'] != device]['RecentPerDay']
-        return float(others.iloc[0]) if len(others) else 0.0
+        around = neighbours.get(str(device))
+        others = device_rate[device_rate.index.isin(around)] if around else device_rate[device_rate.index != str(device)]
+        return float(others.max()) if len(others) else 0.0
 
     summary['NormalTop'] = np.maximum(summary['OwnBusiest'].fillna(0.0), summary['DeviceId'].map(busiest_other))
     week_before = (
@@ -461,6 +470,25 @@ def rebuild_history_classes(history: pd.DataFrame, calls: Optional[pd.DataFrame]
         hist = hist[~replaced]
     combined = pd.concat([df for df in (hist, counted) if not df.empty], ignore_index=True)
     return _clean_history(combined).sort_values(['Date', 'DeviceId', 'Preempt']).reset_index(drop=True)
+
+
+def preempt_neighbours(signals, max_miles: float = PREEMPT_NEAR_MILES) -> dict:
+    """{DeviceId as text: the DeviceIds as text of the signals around it}: on its corridor, or within max_miles. Signals
+    with neither are left out."""
+    from .coordination_check import _coordinates, _corridors, _miles_from
+    if signals is None or getattr(signals, 'empty', True):
+        return {}
+    out: dict = {}
+    corridors = _corridors(signals)
+    for _, members in corridors.groupby('Corridor')['DeviceId']:
+        for device in members:
+            out.setdefault(device, set()).update(set(members) - {device})
+    where = _coordinates(signals)
+    if where is not None:
+        for device in where.index:
+            miles = _miles_from(where, device)
+            out.setdefault(device, set()).update(set(miles[(miles <= max_miles) & (miles.index != device)].index))
+    return {device: around for device, around in out.items() if around}
 
 
 def build_section_preempt_alerts(
