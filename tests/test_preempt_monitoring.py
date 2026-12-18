@@ -383,6 +383,25 @@ def test_erratic_input_is_flagged():
     assert alerts['Direction'].tolist() == [DIRECTION_INCREASE]
 
 
+def test_a_repaired_preempt_rising_into_its_old_range_does_not_alert():
+    # Off for three weeks, then back to its usual 9 or so a day
+    counts = [9, 10, 8, 9, 11, 9, 8] + [0] * 21 + [9, 11, 8, 10, 9, 10, 9]
+    assert build_preempt_alerts(_history('sig-1', counts)).empty
+
+
+def test_a_preempt_rising_from_zero_into_the_range_of_others_does_not_alert():
+    # Finfeather Rd & Turkey Creek Rd, Jan 2025: 0.0 to 9.4 calls a day while another signal's preempt ran about 12 a day
+    alone = _history('sig-1', [0] * 35 + [9, 11, 8, 10, 9, 10, 9])
+    assert build_preempt_alerts(alone)['DeviceId'].tolist() == ['sig-1']
+    busy = _history('sig-2', [12] * 42)
+    assert build_preempt_alerts(pd.concat([alone, busy], ignore_index=True)).empty
+
+
+def test_a_preempt_rising_from_zero_above_the_range_around_it_alerts():
+    history = pd.concat([_history('sig-1', [0] * 35 + [40] * 7), _history('sig-2', [12] * 42)], ignore_index=True)
+    assert build_preempt_alerts(history)['DeviceId'].tolist() == ['sig-1']
+
+
 def test_few_quiet_days_do_not_alert():
     # Real series: about 2 a day, then five days of nothing, then back.
     counts = [2, 1, 0, 1, 5, 0, 6, 2, 1, 1, 5, 4, 0, 2, 1, 2, 0, 0, 0, 0, 0]

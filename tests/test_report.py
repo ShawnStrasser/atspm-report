@@ -638,6 +638,29 @@ class TestClearanceIntervals(unittest.TestCase):
             [4.0] * 60 + [3.0] * 20, event_class="Overlap Yellow", event_value=3))
         self.assertEqual(process_clearance_intervals(timeline).iloc[0]['ShortCount'], 20)
 
+    def _overlap_with_phases(self, pairs):
+        """Overlap 3's yellows, each starting with the yellow of a phase: pairs of (overlap yellow s, phase)."""
+        overlap = self._with_preceding_overlap_green(self._timeline(
+            [d for d, _ in pairs], event_class="Overlap Yellow", event_value=3))
+        yellows = overlap[overlap["EventClass"] == "Overlap Yellow"]
+        phases = pd.DataFrame({"DeviceId": "1", "StartTime": yellows["StartTime"].to_numpy(),
+                               "EndTime": yellows["StartTime"].to_numpy() + pd.Timedelta(seconds=4), "Duration": 4.0,
+                               "IsValid": True, "EventClass": "Yellow", "EventValue": [p for _, p in pairs]})
+        return pd.concat([overlap, phases], ignore_index=True)
+
+    def test_an_overlap_has_one_usual_yellow_for_each_phase_it_ends_with(self):
+        """Villa Maria & Briarcrest overlap 3: 4.0 s with phase 1's yellow, 3.5 s with phase 4's."""
+        timeline = self._overlap_with_phases([(4.0, 1)] * 60 + [(3.5, 4)] * 20)
+        alerts = process_clearance_intervals(timeline)
+        self.assertTrue(alerts[alerts["EventClass"] == "Overlap Yellow"].empty)
+
+    def test_an_overlap_yellow_off_its_phases_usual_length_is_reported(self):
+        # 3.5 s with phase 1, whose usual is 4.0 s: the other phase's length does not excuse it
+        timeline = self._overlap_with_phases([(4.0, 1)] * 60 + [(3.5, 4)] * 20 + [(3.5, 1)] * 3)
+        alert = process_clearance_intervals(timeline)
+        alert = alert[alert["EventClass"] == "Overlap Yellow"].iloc[0]
+        self.assertEqual(alert['ShortCount'], 3)
+
     def test_a_phase_yellow_keeps_one_usual_length(self):
         alert = process_clearance_intervals(self._timeline([4.0] * 60 + [3.5] * 20)).iloc[0]
         self.assertEqual(alert['ShortCount'], 20)

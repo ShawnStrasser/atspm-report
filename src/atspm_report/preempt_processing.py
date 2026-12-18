@@ -92,6 +92,12 @@ PREEMPT_INCREASE_MIN_EXTRA_PER_DAY = 5.0
 PREEMPT_DECREASE_MAX_RATIO = 0.1
 PREEMPT_DECREASE_MIN_BASELINE_PER_DAY = 1.0
 
+# A preempt under this many calls a day in its baseline, or in the week before the recent one, was off or barely firing. Its rise is judged against the
+# normal range of preempts around it, not its own baseline: the busiest week in its own history, or the busiest
+# other preempt of the agency's section this week, whichever is higher. Rising into that range is a repair (a
+# detector fixed after weeks of silence: 0 to 9.4 calls a day); only a rate above it is an alert.
+PREEMPT_LOW_BASELINE_PER_DAY = 1.0
+
 DIRECTION_INCREASE = 'Increase'
 DIRECTION_DECREASE = 'Decrease'
 
@@ -289,7 +295,9 @@ def build_preempt_alerts(
     binomial of mean n*mu and variance n*v:
 
         increase: recent/day >= increase_min_ratio * mu,
-                  recent/day >= mu + increase_min_extra, and P(X >= S) < max_p_value
+                  recent/day >= mu + increase_min_extra, and P(X >= S) < max_p_value; from a baseline, or a
+                  week before, under PREEMPT_LOW_BASELINE_PER_DAY also above the normal range around it (its own busiest week,
+                  or the busiest other signal's preempt this week, whichever is higher)
         decrease: baseline mean >= decrease_min_baseline,
                   recent/day <= decrease_max_ratio * baseline mean, and P(X <= S) < max_p_value
 
@@ -353,9 +361,31 @@ def build_preempt_alerts(
 
     # Size-of-change gates first; the tail probability is only computed for
     # the few pairs that pass them.
+    # The normal range for a preempt that was off or barely firing (PREEMPT_LOW_BASELINE_PER_DAY)
+    own_busiest = (
+        baseline.groupby(pair_cols)['Count']
+        .agg(lambda counts: counts.rolling(recent_days, min_periods=1).mean().max())
+        .rename('OwnBusiest').reset_index()
+    )
+    summary = summary.merge(own_busiest, on=pair_cols, how='left')
+    rates = summary[['DeviceId', 'RecentPerDay']].sort_values('RecentPerDay', ascending=False)
+    top = rates.drop_duplicates('DeviceId').head(2)
+
+    def busiest_other(device) -> float:
+        others = top[top['DeviceId'] != device]['RecentPerDay']
+        return float(others.iloc[0]) if len(others) else 0.0
+
+    summary['NormalTop'] = np.maximum(summary['OwnBusiest'].fillna(0.0), summary['DeviceId'].map(busiest_other))
+    week_before = (
+        grid[(grid['DaysFromEnd'] >= recent_days) & (grid['DaysFromEnd'] < 2 * recent_days)]
+        .groupby(pair_cols)['Count'].mean().rename('WeekBefore').reset_index()
+    )
+    summary = summary.merge(week_before, on=pair_cols, how='left')
+    low = (summary['BaselinePerDay'] < PREEMPT_LOW_BASELINE_PER_DAY) | (summary['WeekBefore'] < PREEMPT_LOW_BASELINE_PER_DAY)
     increase = (
         (summary['RecentPerDay'] >= increase_min_ratio * summary['Rate'])
         & (summary['RecentPerDay'] >= summary['Rate'] + increase_min_extra)
+        & (~low | (summary['RecentPerDay'] > summary['NormalTop']))
     )
     decrease = (
         ~increase
