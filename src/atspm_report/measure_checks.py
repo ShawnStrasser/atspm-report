@@ -82,11 +82,12 @@ PLATOON_TREND = 'platoon_ratio_trend'
 SPLIT_FAIL_CHANGE = 'split_failure_change'
 DELAY_CHANGE = 'delay_change'
 PLATOON_CHANGE = 'platoon_ratio_change'
-SECTION_TITLES = {DELAY_RISE: 'Sudden Rise in Delay', DELAY_CHANGE: 'Lasting Rise in Delay',
+LONG_WAIT = 'long_wait'
+SECTION_TITLES = {LONG_WAIT: 'Long Waits', DELAY_RISE: 'Sudden Rise in Delay', DELAY_CHANGE: 'Lasting Rise in Delay',
                   SPLIT_FAIL_CHANGE: 'Lasting Rise in Split Failures', SPLIT_FAIL_TREND: 'Rising Split Failures',
                   PLATOON_CHANGE: 'Lasting Fall in Platoon Ratio', PLATOON_TREND: 'Falling Platoon Ratio'}
 # Every measure-check alert type, in report order.
-MEASURE_ALERT_TYPES = [DELAY_RISE, DELAY_CHANGE, SPLIT_FAIL_CHANGE, SPLIT_FAIL_TREND, PLATOON_CHANGE, PLATOON_TREND]
+MEASURE_ALERT_TYPES = [LONG_WAIT, DELAY_RISE, DELAY_CHANGE, SPLIT_FAIL_CHANGE, SPLIT_FAIL_TREND, PLATOON_CHANGE, PLATOON_TREND]
 ID_COLUMNS = ['DeviceId', 'Phase']
 
 # ---- Sudden rise in delay per vehicle: the study's proposal (2026-11-16, ODOT data 11-09 to 11-15) ------------------------
@@ -141,6 +142,12 @@ PLATOON_CHANGE_MIN_ARRIVALS = 300
 PLATOON_CHANGE_MIN_HOURS = 4        # coordinated, fault-free hours in the day (a signal coordinated an hour or two is noise)
 
 ALERT_COLUMNS = ['DeviceId', 'Date', 'Phase', 'Text', 'Hours', 'Value', 'Usual']
+
+# ---- Long waits (atspm phase_wait's TotalLongWaits: a called phase not passed by, not running free, waiting over twice the
+# cycle length) ------------------------------------------------------------------------------------------------------------
+# A signal alerts on a day with this many long waits or more over all its phases. Bryan's events, Dec 2-15 2026: 4 long
+# waits on 3 signals, each one missed cycle under a flashing yellow arrow (user, 2026-12-18: ship at 3, adjust later).
+LONG_WAIT_MIN_PER_DAY = 3
 
 
 def _empty() -> pd.DataFrame:
@@ -783,6 +790,43 @@ def platoon_change_alerts(platoon_ratio, report_day, faults: Optional[pd.DataFra
                  f"{_day_label(r.Date)}, against {r.avg_before:.2f} in the week before, and it held for the week after "
                  f"(1.0 is traffic arriving at random; lower, more of it arrives on red)." for r in found.itertuples()],
         'Hours': [[] for _ in range(len(found))], 'Value': found['avg_after'].values, 'Usual': found['avg_before'].values})
+    return _latest_per_phase([out[ALERT_COLUMNS]], report_day)
+
+
+def long_wait_alerts(phase_wait, report_day, devices: Optional[list] = None, check_days: int = 1,
+                     min_per_day: int = LONG_WAIT_MIN_PER_DAY) -> pd.DataFrame:
+    """Signals with min_per_day long waits or more on a judged day (judged_days), all phases together: one row per phase
+    that had one, on the signal's latest such day; Value is the phase's long waits that day. Quiet without TotalLongWaits
+    (atspm before long waits)."""
+    if report_day is None or not mi.present(phase_wait) or 'TotalLongWaits' not in table_columns(phase_wait):
+        return _empty()
+    days = judged_days(report_day, check_days)
+    con = mi.connect()
+    try:
+        con.register('w', phase_wait)
+        found = con.execute("""
+            WITH d AS (
+                SELECT CAST(DeviceId AS VARCHAR) AS DeviceId, CAST(Phase AS INTEGER) AS Phase,
+                       CAST(CAST(TimeStamp AS TIMESTAMP) AS DATE) AS Date, SUM(COALESCE(TotalLongWaits, 0)) AS n
+                FROM w WHERE CAST(TimeStamp AS TIMESTAMP) >= ? AND CAST(TimeStamp AS TIMESTAMP) < ?
+                GROUP BY ALL HAVING SUM(COALESCE(TotalLongWaits, 0)) > 0
+            )
+            SELECT *, SUM(n) OVER (PARTITION BY DeviceId, Date) AS total FROM d
+        """, [days[0].to_pydatetime(), (days[-1] + pd.Timedelta(days=1)).to_pydatetime()]).df()
+    finally:
+        con.close()
+    if devices is not None:
+        found = found[found['DeviceId'].isin([str(d) for d in devices])]
+    found = found[found['total'] >= min_per_day]
+    if found.empty:
+        return _empty()
+    found = found.assign(Date=pd.to_datetime(found['Date']).astype('datetime64[us]'))
+    found = found[found['Date'] == found.groupby('DeviceId')['Date'].transform('max')]
+    out = pd.DataFrame({
+        'DeviceId': found['DeviceId'].values, 'Date': found['Date'].values, 'Phase': found['Phase'].astype(int).values,
+        'Text': [f"Phase {int(r.Phase)} waited over twice the cycle length {int(r.n)} {'time' if r.n == 1 else 'times'} "
+                 f"({int(r.total)} at the signal that day)." for r in found.itertuples()],
+        'Hours': [[] for _ in range(len(found))], 'Value': found['n'].astype(float).values, 'Usual': None})
     return _latest_per_phase([out[ALERT_COLUMNS]], report_day)
 
 

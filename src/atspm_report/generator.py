@@ -147,8 +147,8 @@ from .coordination_check import (
 )
 from . import measure_checks, measure_inputs
 from .measure_checks import (
-    DELAY_CHANGE, DELAY_RISE, PLATOON_CHANGE, PLATOON_TREND, SPLIT_FAIL_CHANGE, SPLIT_FAIL_TREND, delay_change_alerts,
-    delay_rise_alerts, platoon_change_alerts, split_failure_change_alerts, trend_alerts,
+    DELAY_CHANGE, DELAY_RISE, LONG_WAIT, PLATOON_CHANGE, PLATOON_TREND, SPLIT_FAIL_CHANGE, SPLIT_FAIL_TREND, delay_change_alerts,
+    delay_rise_alerts, long_wait_alerts, platoon_change_alerts, split_failure_change_alerts, trend_alerts,
     STEP_LOOKBACK_DAYS as DELAY_RISE_LOOKBACK_DAYS,
 )
 from . import timing_insights
@@ -641,6 +641,7 @@ ALERT_CONFIG = {
     SPLIT_FAIL_CHANGE: {'id_cols': ['DeviceId', 'Phase'], 'file_suffix': 'split_failure_change_alerts'},
     DELAY_CHANGE: {'id_cols': ['DeviceId', 'Phase'], 'file_suffix': 'delay_change_alerts'},
     PLATOON_CHANGE: {'id_cols': ['DeviceId', 'Phase'], 'file_suffix': 'platoon_ratio_change_alerts'},
+    LONG_WAIT: {'id_cols': ['DeviceId', 'Phase'], 'file_suffix': 'long_wait_alerts'},
     # Timing Insights (timing_insights): how each phase uses its green; Phase 0 for Max Capacity (the whole signal).
     timing_insights.ALERT_TYPE: {'id_cols': timing_insights.ID_COLUMNS, 'file_suffix': 'timing_insight_alerts'},
 }
@@ -830,6 +831,9 @@ class ReportGenerator:
               coordinated hours, from 2026-11-16 (measure_checks.platoon_change_alerts; quiet until a week before and
               after a change exist). Needs platoon_ratio and coordination_agg over the 23 days before the report day.
               Default: False
+            - long_wait_check_enabled (bool): A signal with 3 or more long waits in a day over all its phases
+              (measure_checks.long_wait_alerts: phase_wait's TotalLongWaits, atspm's called waits over twice the cycle
+              length, not passed by and not running free), one row per phase that had one. Default: False
             - measure_check_days (int): Most days those three checks judge in one run: the report day and the earlier
               days the last report did not cover (by the detector health history, as its window), so a Monday run after
               a Friday run judges Friday to Sunday. Without that history, all of them. Default: 3
@@ -990,6 +994,7 @@ class ReportGenerator:
             'split_failure_change_enabled': False,
             'delay_change_enabled': False,
             'platoon_ratio_change_enabled': False,
+            'long_wait_check_enabled': False,
             'measure_check_days': 3,
             # Timing Insights: off until approved.
             timing_insights.CONFIG_SWITCH: False,
@@ -1733,6 +1738,9 @@ class ReportGenerator:
                 new_alerts[PLATOON_CHANGE] = platoon_change_alerts(platoon_ratio, report_day, measure_faults,
                                                                    coordination=coordination_agg, devices=measure_devices,
                                                                    check_days=check_days, still_on=self.config['measure_changes_still_on'] and not today_so_far)
+            if self.config['long_wait_check_enabled'] and not _is_empty(phase_wait):
+                log_message("Checking for long waits...", 1, verbosity)
+                new_alerts[LONG_WAIT] = long_wait_alerts(phase_wait, report_day, devices=measure_devices, check_days=check_days)
             insight_checks = timing_insights.enabled_checks(self.config)
             if insight_checks:
                 log_message("Checking timing insights (green use by phase)...", 1, verbosity)

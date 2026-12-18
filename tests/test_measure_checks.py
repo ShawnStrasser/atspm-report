@@ -502,7 +502,7 @@ def test_one_big_day_in_a_noisy_phase_is_not_a_step():
 
 
 def test_every_measure_check_is_listed_with_its_title():
-    assert mc.MEASURE_ALERT_TYPES == [mc.DELAY_RISE, mc.DELAY_CHANGE, mc.SPLIT_FAIL_CHANGE, mc.SPLIT_FAIL_TREND,
+    assert mc.MEASURE_ALERT_TYPES == [mc.LONG_WAIT, mc.DELAY_RISE, mc.DELAY_CHANGE, mc.SPLIT_FAIL_CHANGE, mc.SPLIT_FAIL_TREND,
                                       mc.PLATOON_CHANGE, mc.PLATOON_TREND]
     assert set(mc.SECTION_TITLES) == set(mc.MEASURE_ALERT_TYPES)
 
