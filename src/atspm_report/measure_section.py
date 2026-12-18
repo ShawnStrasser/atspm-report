@@ -13,7 +13,7 @@ import pandas as pd
 from . import measure_checks
 
 SECTION_TITLE = 'Performance Measure Changes'
-DELAY, SPLIT, PLATOON = 'Delay per vehicle', 'Split failures', 'Platoon ratio'
+DELAY, SPLIT, PLATOON, WAIT = 'Delay per vehicle', 'Split failures', 'Platoon ratio', 'Phase wait'
 
 
 def alert_types() -> list:
@@ -24,11 +24,15 @@ def alert_types() -> list:
 def measure_name(alert_type: str) -> str:
     """The measure an alert type watches, in plain words."""
     kind = str(alert_type)
+    if kind == measure_checks.LONG_WAIT:
+        return WAIT
     return DELAY if kind.startswith('delay') else SPLIT if kind.startswith('split') else PLATOON
 
 
 def change_words(alert_type: str) -> str:
     """The kind of change ('Sudden rise', 'Lasting fall', ...), from the check's own title."""
+    if alert_type == measure_checks.LONG_WAIT:
+        return 'Long waits'
     title = measure_checks.SECTION_TITLES.get(alert_type, '')
     words = title.split(' in ')[0] if ' in ' in title else f"{title.split(' ')[0]} trend"
     return words[:1].upper() + words[1:].lower()
@@ -42,6 +46,8 @@ def value_text(measure: str, value) -> str:
         return f"{value:.0f} s"
     if measure == SPLIT:
         return f"{100 * value:.0f} %"
+    if measure == WAIT:
+        return f"{value:.0f} over 2 cycles"
     return f"{value:.2f}"
 
 
@@ -87,6 +93,11 @@ def _day(value) -> str:
 def focus_line(alert_type: str, row) -> str:
     """One alert as a Signal Focus line: 'Delay per vehicle on phase 4 rose from 10 s to 25 s on Wed 11/18'."""
     measure = measure_name(alert_type)
+    if alert_type == measure_checks.LONG_WAIT:
+        count = int(row['Value'])
+        date = pd.to_datetime(row.get('Date'), errors='coerce')
+        on = f" on {_day(date.tz_localize(None) if date.tzinfo else date)}" if pd.notna(date) else ''
+        return f"Phase {int(row['Phase'])} waited over twice the cycle length {count} {'time' if count == 1 else 'times'}{on}"
     before, now = value_text(measure, row.get('Usual')), value_text(measure, row.get('Value'))
     text = f"{measure} on phase {int(row['Phase'])}"
     if before and now:

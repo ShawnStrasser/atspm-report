@@ -110,6 +110,13 @@ def _cycle_lengths(frame):
     return out
 
 
+def _has_column(con, table, column) -> bool:
+    try:
+        return column.lower() in {c[0].lower() for c in con.execute(f'SELECT * FROM "{table}" LIMIT 0').description}
+    except Exception:
+        return False
+
+
 def _frame(con, sql, params, timezone=None):
     """A query's rows as a DataFrame, None when the table is missing or nothing matched."""
     try:
@@ -155,7 +162,9 @@ def load_inputs(con, report_date, *, signals: pd.DataFrame, config: Optional[dic
                                    'ORDER BY TimeStamp', [start, end], timezone)
     data['pedestrian'] = _frame(con, f'SELECT TimeStamp, DeviceId, Phase, PedActuation, PedServices FROM "{t["ped"]}" '
                                      'WHERE TimeStamp >= ? AND TimeStamp < ? ORDER BY TimeStamp', [start, end], timezone)
-    data['phase_wait'] = _frame(con, f'SELECT TimeStamp, DeviceId, Phase, AvgPhaseWait, MaxPhaseWait, TotalSkips '
+    # TotalLongWaits from atspm with long waits; none in a table made before it
+    long_waits = 'TotalLongWaits' if _has_column(con, t['phase_wait'], 'TotalLongWaits') else 'NULL::SMALLINT AS TotalLongWaits'
+    data['phase_wait'] = _frame(con, f'SELECT TimeStamp, DeviceId, Phase, AvgPhaseWait, MaxPhaseWait, TotalSkips, {long_waits} '
                                      f'FROM "{t["phase_wait"]}" WHERE TimeStamp >= ? AND TimeStamp < ? ORDER BY TimeStamp',
                                 [skip_start, end], timezone)
     data['coordination_agg'] = _cycle_lengths(_frame(
