@@ -92,11 +92,9 @@ PREEMPT_INCREASE_MIN_EXTRA_PER_DAY = 5.0
 PREEMPT_DECREASE_MAX_RATIO = 0.1
 PREEMPT_DECREASE_MIN_BASELINE_PER_DAY = 1.0
 
-# A preempt under this many calls a day in its baseline, or in the week before the recent one, was off or barely firing. Its rise is judged against the
-# normal range of preempts around it, not its own baseline: the busiest week in its own history, or the busiest
-# other preempt of the agency's section this week, whichever is higher. Rising into that range is a repair (a
-# detector fixed after weeks of silence: 0 to 9.4 calls a day); only a rate above it is an alert.
-PREEMPT_LOW_BASELINE_PER_DAY = 1.0
+# A rise is an alert only above the normal range around the preempt: the busiest week in its own history, or the
+# busiest other preempt of the signals around it this week, whichever is higher. Rising from below that range into it
+# is not (a detector fixed after weeks of silence: 0 to 9.4 calls a day; a preempt at 1.1 a day rising to 10.4).
 # "Around it": the signals on its corridor (the signals table's corridor column) and those within this many miles. A
 # signal with neither (no coordinates, no corridor) is compared with every other signal of the report.
 PREEMPT_NEAR_MILES = 2.0
@@ -299,8 +297,8 @@ def build_preempt_alerts(
     binomial of mean n*mu and variance n*v:
 
         increase: recent/day >= increase_min_ratio * mu,
-                  recent/day >= mu + increase_min_extra, and P(X >= S) < max_p_value; from a baseline, or a
-                  week before, under PREEMPT_LOW_BASELINE_PER_DAY also above the normal range around it (its own busiest week,
+                  recent/day >= mu + increase_min_extra, P(X >= S) < max_p_value, and above the normal
+                  range around it (its own busiest week,
                   or the busiest preempt this week of the signals around it (neighbours: {DeviceId as text: their
                   DeviceIds as text}, preempt_neighbours), whichever is higher; every other signal where neighbours
                   names none)
@@ -367,7 +365,7 @@ def build_preempt_alerts(
 
     # Size-of-change gates first; the tail probability is only computed for
     # the few pairs that pass them.
-    # The normal range for a preempt that was off or barely firing (PREEMPT_LOW_BASELINE_PER_DAY)
+    # The normal range around the preempt: a rise into it is not an alert
     own_busiest = (
         baseline.groupby(pair_cols)['Count']
         .agg(lambda counts: counts.rolling(recent_days, min_periods=1).mean().max())
@@ -385,16 +383,10 @@ def build_preempt_alerts(
         return float(others.max()) if len(others) else 0.0
 
     summary['NormalTop'] = np.maximum(summary['OwnBusiest'].fillna(0.0), summary['DeviceId'].map(busiest_other))
-    week_before = (
-        grid[(grid['DaysFromEnd'] >= recent_days) & (grid['DaysFromEnd'] < 2 * recent_days)]
-        .groupby(pair_cols)['Count'].mean().rename('WeekBefore').reset_index()
-    )
-    summary = summary.merge(week_before, on=pair_cols, how='left')
-    low = (summary['BaselinePerDay'] < PREEMPT_LOW_BASELINE_PER_DAY) | (summary['WeekBefore'] < PREEMPT_LOW_BASELINE_PER_DAY)
     increase = (
         (summary['RecentPerDay'] >= increase_min_ratio * summary['Rate'])
         & (summary['RecentPerDay'] >= summary['Rate'] + increase_min_extra)
-        & (~low | (summary['RecentPerDay'] > summary['NormalTop']))
+        & (summary['RecentPerDay'] > summary['NormalTop'])
     )
     decrease = (
         ~increase
