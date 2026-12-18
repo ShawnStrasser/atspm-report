@@ -285,6 +285,9 @@ def process_clearance_intervals(
         "Red": float(config.get("clearance_red_max_seconds", DEFAULT_RED_MAX_SECONDS)),
     } if max_enabled else {})
 
+    # The phase yellows an overlap's yellow can come with (_usual_by_phase)
+    phase_yellows = (df.loc[(df["EventClass"] == "Yellow") & df["IsValid"].astype(bool), ["DeviceId", "StartTime", "EventValue"]]
+                     .rename(columns={"EventValue": "WithPhase"}).dropna().sort_values("StartTime"))
     group_cols = ["DeviceId", "EventClass", "EventValue"]
     df = _movements_that_can_alert(df, group_cols, yellow_min, red_min, tolerance, max_seconds)
     if df.empty:
@@ -302,17 +305,21 @@ def process_clearance_intervals(
         durations = group["Duration"].astype(float)
         median_duration = float(durations.median())
         is_red = "Red" in str(event_class)
-        # What each interval is judged against: the median, or for an overlap with two usual yellows the nearer one.
+        # What each interval is judged against: the median, or for an overlap's yellow the usual one of the phase it
+        # ends with (without phase yellows, the nearer of its two usual lengths).
         expected = median_duration
 
         if str(event_class) == "Overlap Yellow":
             within_ratio = float((durations.sub(median_duration).abs() <= overlap_fixed_within).mean())
             if median_duration > overlap_fixed_median_max or within_ratio < overlap_fixed_ratio:
                 continue
-            usual = usual_durations(durations, yellow_min - tolerance)
-            if len(usual) == 2:
-                first, second = ((durations - value).abs() for value in usual)
-                expected = pd.Series(np.where(first <= second, usual[0], usual[1]), index=group.index)
+            expected = _usual_by_phase(group, durations, median_duration, phase_yellows, yellow_min - tolerance)
+            if expected is None:
+                usual = usual_durations(durations, yellow_min - tolerance)
+                expected = median_duration
+                if len(usual) == 2:
+                    first, second = ((durations - value).abs() for value in usual)
+                    expected = pd.Series(np.where(first <= second, usual[0], usual[1]), index=group.index)
 
         if is_red:
             # Red clearance may vary. Only values below the configured global
@@ -387,6 +394,28 @@ def process_clearance_intervals(
         return pd.DataFrame(columns=columns)
 
     return pd.DataFrame(alert_rows).reindex(columns=columns)
+
+
+# An overlap's yellow comes with a phase's yellow when they start this close together
+WITH_PHASE_SECONDS = 0.25
+
+
+def _usual_by_phase(group, durations, median_duration, phase_yellows, floor):
+    """Each overlap yellow's usual length: that of the phase yellow it starts with, or None when the device logged no
+    phase yellow. A flashing yellow arrow overlap ends with one yellow after its protected green and another with the
+    opposing through, so it may have two usual lengths, but each phase only one: the median of the overlap's yellows
+    with that phase, when there are SECOND_USUAL_MIN_COUNT of them, SECOND_USUAL_MIN_SHARE of all, and it is not under
+    floor (the minimum yellow). Any other yellow is judged against the overlap's median."""
+    mine = phase_yellows[phase_yellows["DeviceId"] == group["DeviceId"].iloc[0]][["StartTime", "WithPhase"]]
+    if mine.empty:
+        return None
+    rows = pd.DataFrame({"StartTime": group["StartTime"].to_numpy(), "Duration": durations.to_numpy(), "_i": range(len(group))})
+    matched = pd.merge_asof(rows.sort_values("StartTime"), mine, on="StartTime", direction="nearest",
+                            tolerance=pd.Timedelta(seconds=WITH_PHASE_SECONDS)).sort_values("_i")
+    usual = matched.groupby("WithPhase")["Duration"].agg(["median", "size"])
+    usual = usual[(usual["size"] >= SECOND_USUAL_MIN_COUNT) & (usual["size"] >= SECOND_USUAL_MIN_SHARE * len(rows))
+                  & (usual["median"] >= floor - FLOAT_EPSILON)]["median"]
+    return pd.Series(matched["WithPhase"].map(usual).fillna(median_duration).to_numpy(), index=group.index)
 
 
 def usual_durations(durations, least: float = 0.0) -> list:
