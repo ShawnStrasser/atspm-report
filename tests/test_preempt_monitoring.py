@@ -402,6 +402,27 @@ def test_a_preempt_rising_from_zero_above_the_range_around_it_alerts():
     assert build_preempt_alerts(history)['DeviceId'].tolist() == ['sig-1']
 
 
+FINFEATHER = [1, 1, 2, 1, 0, 1, 2] * 5 + [10, 11, 10, 11, 10, 11, 10]      # 1.1 to 10.4 calls a day
+
+
+def test_a_preempt_rising_from_under_a_call_a_day_into_the_range_of_others_does_not_alert():
+    # Finfeather Rd & Turkey Creek Rd, preempt 1: 1.1 to 10.4 calls a day while another signal's preempt ran about 12 a day
+    rising = _history('sig-1', FINFEATHER)
+    assert build_preempt_alerts(rising)['DeviceId'].tolist() == ['sig-1']
+    assert build_preempt_alerts(pd.concat([rising, _history('sig-2', [12] * 42)], ignore_index=True)).empty
+
+
+def test_a_preempt_rising_from_several_a_day_into_the_range_of_others_does_not_alert():
+    rising = _history('sig-1', [3, 2, 4, 3, 3, 2, 4] * 5 + [20, 18, 25, 19, 22, 21, 20])
+    assert build_preempt_alerts(pd.concat([rising, _history('sig-2', [25] * 42)], ignore_index=True)).empty
+
+
+def test_a_preempt_rising_above_the_range_around_it_alerts():
+    rising = _history('sig-1', FINFEATHER[:35] + [40] * 7)
+    history = pd.concat([rising, _history('sig-2', [12] * 42)], ignore_index=True)
+    assert build_preempt_alerts(history)['DeviceId'].tolist() == ['sig-1']
+
+
 def test_the_range_around_a_preempt_is_its_corridor_and_nearby_signals():
     from atspm_report.preempt_processing import preempt_neighbours
     signals = pd.DataFrame({'DeviceId': ['sig-1', 'sig-2', 'sig-3', 'sig-4'],
