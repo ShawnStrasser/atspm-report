@@ -1347,6 +1347,22 @@ def _generate_pdf_report(
             trend_header='Skips/Day',
         ))
 
+        # Section: Long Waits, right below the phases that were skipped.
+        long_waits, total_long_waits = measure_section.long_wait_table(
+            (measure_alerts or {}).get(measure_checks.LONG_WAIT), signals_df, region, max_table_rows)
+        if not long_waits.empty:
+            content.append(Paragraph(f'New {measure_section.LONG_WAITS_TITLE}', styles['SectionHeading']))
+            content.append(Paragraph(measure_section.LONG_WAITS_NOTE, styles['Normal']))
+            content.append(Spacer(1, 0.1*inch))
+            content.extend(create_reportlab_table(long_waits, measure_section.LONG_WAITS_TITLE, styles, total_count=total_long_waits,
+                                                  max_rows=max_table_rows, include_trend=False))
+            content.append(Spacer(1, 0.3*inch))
+        later_waits, total_later_waits = measure_section.long_wait_table(
+            (ongoing_alerts or {}).get(measure_checks.LONG_WAIT), signals_df, region, rotated_limit)
+        total_later_waits = _waiting_total(ongoing_waiting, measure_checks.LONG_WAIT, total_later_waits,
+                                           lambda frame: measure_section.long_wait_table(frame, signals_df, region, 1))
+        ongoing_content.extend(_ongoing_section(measure_section.LONG_WAITS_TITLE, later_waits, total_later_waits, styles, max_table_rows))
+
         # Section: Detector Health, from atspm-detector. Faults first, then the
         # lane closures and timing plan changes as information.
         ongoing_atspm_health = ongoing_alerts.get(ATSPM_DETECTOR_HEALTH)
@@ -1591,7 +1607,7 @@ def _generate_pdf_report(
             ongoing_content.extend([Paragraph(COORDINATION_TITLE, styles['SubsectionHeading']), Spacer(1, 0.1*inch)]
                                    + _coordination_group_flowables(ongoing_coordination_groups, styles))
 
-        # Section: Performance Measure Changes, every check on atspm's per-phase measures in one table. A signal in Signal
+        # Section: Performance Measure Changes, every check of a change in atspm's per-phase measures in one table. A signal in Signal
         # Focus has them told there, so it leaves this table as it leaves the others.
         for title, rows, total, ongoing_rows, total_ongoing in _measure_sections(
                 measure_alerts, ongoing_alerts, signals_df, region, max_table_rows, rotated_limit,

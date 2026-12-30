@@ -144,8 +144,8 @@ PLATOON_CHANGE_MIN_HOURS = 4        # coordinated, fault-free hours in the day (
 
 ALERT_COLUMNS = ['DeviceId', 'Date', 'Phase', 'Text', 'Hours', 'Value', 'Usual']
 
-# ---- Long waits (atspm phase_wait's TotalLongWaits: a called phase not passed by, not running free, waiting over twice the
-# cycle length) ------------------------------------------------------------------------------------------------------------
+# ---- Long waits (atspm phase_wait's TotalLongWaits: a called phase not passed by, not running free, waiting over 1.5
+# times the cycle length) ------------------------------------------------------------------------------------------------------------
 # A signal alerts on a day with this many long waits or more over all its phases. Two weeks at one agency: 4 long
 # waits on 3 signals, each one missed cycle under a flashing yellow arrow (user, 2026-12-18: ship at 3, adjust later).
 LONG_WAIT_MIN_PER_DAY = 3

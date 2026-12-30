@@ -47,6 +47,7 @@ from .detector_triage import FAULT_KINDS, KIND_WORDS, OTHER_PHASES, PED_KINDS, S
 from .focus_overview import phase_words, went_words
 from .health_story import HEADINGS, SILENT_LABELS, _kinds, _when
 from . import measure_section
+from .measure_checks import LONG_WAIT
 from .preempt_cascade import DIRECTION_BUS_INTERRUPTED, DIRECTION_FALSE_CALLS, SECTION_RAIL, SECTION_TSP, direction_label
 from .table_generation import ONGOING_SINCE_COLUMN, _format_conflict_pair, _format_clearance_movement
 
@@ -63,6 +64,7 @@ CONTROLLER_EVENTS = CONTROLLER_EVENTS_CATEGORY
 # comes here for them (one area never qualifies), but they count beside its other problems and belong with a detector or
 # button fault on the same phase.
 MEASURES = 'Performance measures'
+LONG_WAITS = 'Long waits'      # its own area, below the skips; like the measures it never brings a signal here alone
 HARM_ROW, OTHER_DETECTORS_ROW, INFORMATION_ROW = 'Detector problems with worse operations during the fault', 'Other detector problems', 'For information'
 # A detector fault that left its phase's green unserved: the first row, in red (user, 2026-11-23). Ped walks lost are not this.
 SERVICE_ROW = 'PHASE STOPPED SERVING'
@@ -76,7 +78,7 @@ SEVERITY = {
     CONFLICTS: 5.0,
     'preempt fault': 4.0, 'flash alarm': 4.0, 'service lost': 4.0,
     'harm to other phases': 3.0, SKIPS: 3.0,
-    MAX_OUTS: 2.0, MEASURES: 2.0, 'preempt change': 2.0, ALARMS: 2.0, 'coordination urgent': 2.0,
+    MAX_OUTS: 2.0, MEASURES: 2.0, LONG_WAITS: 2.0, 'preempt change': 2.0, ALARMS: 2.0, 'coordination urgent': 2.0,
     DETECTORS: 1.0, PED_CATEGORY: 1.0, 'skips rare': 1.0, COORDINATION: 1.0, CONTROLLER_EVENTS: 1.0,
     MISSING: 0.0,
 }
@@ -97,11 +99,11 @@ MIN_SCORE = 7.0
 MIN_TYPES = 3
 # A detector or button fault belongs with max outs, skips or another fault on a phase they share.
 FAULT_CATEGORIES = frozenset({DETECTORS, PED_CATEGORY})
-PHASE_CATEGORIES = frozenset({MAX_OUTS, SKIPS, MEASURES})
+PHASE_CATEGORIES = frozenset({MAX_OUTS, SKIPS, LONG_WAITS, MEASURES})
 # What an area's score is worth by how many days before the most recent day of data its latest new problem was; older still counts the last.
 RECENCY_WEIGHTS = (1.0, 0.5, 0.25)
 # The table's rows, and so the charts' order, with Missing data always last.
-ROW_ORDER = [SERVICE_ROW, SERVED_LESS_ROW, HARM_ROW, MAX_OUTS, SKIPS, MEASURES, CONFLICTS, CLEARANCE, PREEMPT, ALARMS, COORDINATION, CONTROLLER_EVENTS, PED_CATEGORY, OTHER_DETECTORS_ROW, INFORMATION_ROW, MISSING]
+ROW_ORDER = [SERVICE_ROW, SERVED_LESS_ROW, HARM_ROW, MAX_OUTS, SKIPS, LONG_WAITS, MEASURES, CONFLICTS, CLEARANCE, PREEMPT, ALARMS, COORDINATION, CONTROLLER_EVENTS, PED_CATEGORY, OTHER_DETECTORS_ROW, INFORMATION_ROW, MISSING]
 PREEMPT_CHANGES = ('Increase', 'Decrease')
 FLASH_ALARMS = ('MMU Flash', 'Flash - MMU', 'Flash - Fault Monitor')
 LABEL_WORDS = {'stuck on (together)': 'stuck on', 'count zone held ON': 'stuck on', 'counts dropped': 'counts fall',
@@ -709,7 +711,7 @@ def _alarm_problems(frame, conflicts=frozenset()) -> list:
     return problems
 
 
-def _measure_problems(frames: dict) -> list:
+def _measure_problems(frames: dict, category: str = MEASURES) -> list:
     """frames: measure-check alert type -> its rows (_combined). One problem per signal for all of them, a line per alert,
     worded by measure_section.focus_line (the measure, phase, value before and now, and the day), with no chart."""
     rows = [frame.assign(_type=alert_type) for alert_type, frame in frames.items() if frame is not None and not frame.empty]
@@ -719,7 +721,7 @@ def _measure_problems(frames: dict) -> list:
     problems = []
     for device, group in every.groupby('DeviceId', sort=False):
         lines = [_line(measure_section.focus_line(row['_type'], row), rows=group.loc[[position]]) for position, row in group.iterrows()]
-        problems.append(_problem(device, MEASURES, SEVERITY[MEASURES], len(group), lines, group, on=group['Phase']))
+        problems.append(_problem(device, category, SEVERITY[category], len(group), lines, group, on=group['Phase']))
     return problems
 
 
@@ -782,6 +784,7 @@ def _collect(new_alerts: dict, held_back: dict, alarms: pd.DataFrame, info: pd.D
     problems += _holding_problems(holding)
     problems += _controller_event_problems(controller_events)
     problems += _measure_problems({alert_type: _combined(new_alerts, held_back, alert_type) for alert_type in measure_section.alert_types()})
+    problems += _measure_problems({LONG_WAIT: _combined(new_alerts, held_back, LONG_WAIT)}, LONG_WAITS)
     return problems
 
 

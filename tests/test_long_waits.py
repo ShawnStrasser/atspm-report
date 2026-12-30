@@ -37,8 +37,13 @@ def test_a_long_wait_alert_reads_as_a_line_and_a_table_row():
     assert LONG_WAIT in MEASURE_ALERT_TYPES
     row = long_wait_alerts(waits([(1, 5, '15:15', 3)]), DAY).iloc[0]
     assert measure_section.focus_line(LONG_WAIT, row) == 'Phase 5 waited over 1.5 times the cycle length 3 times on Thu 12/17'
-    table = measure_section.combined({LONG_WAIT: long_wait_alerts(waits([(1, 5, '15:15', 3)]), DAY)})
-    assert table[['Measure', 'Change', 'Before', 'Now']].values.tolist() == [['Phase wait', 'Long waits', '', '3 over 2 cycles']]
+    assert LONG_WAIT not in measure_section.alert_types()      # its own section, not a change of a measure
+    signals = pd.DataFrame({'DeviceId': ['1', '2'], 'Name': ['A', 'B'], 'Region': ['R', 'S']})
+    alerts = long_wait_alerts(waits([(1, 5, '15:15', 3), (2, 4, '08:00', 3), (2, 7, '08:00', 1)]), DAY)
+    table, total = measure_section.long_wait_table(alerts, signals)
+    assert total == 3 and table[['Signal', 'Date', 'Phase', 'Long Waits']].values.tolist() == [
+        ['B', '2026-12-17', 4, 3], ['B', '2026-12-17', 7, 1], ['A', '2026-12-17', 5, 3]]
+    assert measure_section.long_wait_table(alerts, signals, 'R')[0]['Signal'].tolist() == ['A']
 
 
 def test_connection_mode_reads_long_waits_and_none_from_a_table_made_before_them():
@@ -51,10 +56,10 @@ def test_connection_mode_reads_long_waits_and_none_from_a_table_made_before_them
         assert [None if pd.isna(v) else int(v) for v in read['TotalLongWaits']] == expected
 
 
-def test_a_report_with_the_check_on_tells_long_waits_with_the_performance_measures():
+def test_a_report_with_the_check_on_tells_long_waits_in_an_area_of_their_own():
     from pathlib import Path
     from atspm_report import ReportGenerator
-    from atspm_report.signal_focus import MEASURES
+    from atspm_report.signal_focus import LONG_WAITS
     data = Path(__file__).parent / 'data'
     signals = pd.read_parquet(data / 'signals.parquet')
     has_data = pd.read_parquet(data / 'has_data.parquet')
@@ -68,5 +73,5 @@ def test_a_report_with_the_check_on_tells_long_waits_with_the_performance_measur
     result = ReportGenerator({**config, 'long_wait_check_enabled': True}).generate(**inputs)
     assert result['alerts'][LONG_WAIT]['Phase'].tolist() == [1, 5]
     problems = result['signal_problems']
-    lines = [line for row in problems[problems['Category'] == MEASURES].itertuples() for line in row.Lines]
+    lines = [line for row in problems[problems['Category'] == LONG_WAITS].itertuples() for line in row.Lines]
     assert any('Phase 5 waited over 1.5 times the cycle length 2 times' in str(line) for line in lines)

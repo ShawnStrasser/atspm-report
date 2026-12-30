@@ -1,7 +1,8 @@
 """The Performance Measure Changes section: every check on atspm's per-phase measures (measure_checks) in one table.
 
 The checks stay separate alert types (each with its own history, suppression and Ongoing rotation); only the report shows
-them together, one row per alert: the measure, the kind of change, its value before and now, and what happened.
+them together, one row per alert: the measure, the kind of change, its value before and now, and what happened. Long waits
+are not a change of a measure: they have a section of their own, Long Waits, right after Phase Skips (long_wait_table).
 """
 
 from __future__ import annotations
@@ -13,26 +14,25 @@ import pandas as pd
 from . import measure_checks
 
 SECTION_TITLE = 'Performance Measure Changes'
-DELAY, SPLIT, PLATOON, WAIT = 'Delay per vehicle', 'Split failures', 'Platoon ratio', 'Phase wait'
+DELAY, SPLIT, PLATOON = 'Delay per vehicle', 'Split failures', 'Platoon ratio'
+LONG_WAITS_TITLE = 'Long Waits'
+LONG_WAITS_NOTE = ('The phase was called and waited over 1.5 times the cycle length, but the signal did not pass it by, so it is not a '
+                   f'skip. Listed at {measure_checks.LONG_WAIT_MIN_PER_DAY} or more long waits a day at a signal.')
 
 
 def alert_types() -> list:
-    """Every measure-check alert type, in report order."""
-    return list(measure_checks.MEASURE_ALERT_TYPES)
+    """The alert types of this section, in report order."""
+    return [alert_type for alert_type in measure_checks.MEASURE_ALERT_TYPES if alert_type != measure_checks.LONG_WAIT]
 
 
 def measure_name(alert_type: str) -> str:
     """The measure an alert type watches, in plain words."""
     kind = str(alert_type)
-    if kind == measure_checks.LONG_WAIT:
-        return WAIT
     return DELAY if kind.startswith('delay') else SPLIT if kind.startswith('split') else PLATOON
 
 
 def change_words(alert_type: str) -> str:
     """The kind of change ('Sudden rise', 'Lasting fall', ...), from the check's own title."""
-    if alert_type == measure_checks.LONG_WAIT:
-        return 'Long waits'
     title = measure_checks.SECTION_TITLES.get(alert_type, '')
     words = title.split(' in ')[0] if ' in ' in title else f"{title.split(' ')[0]} trend"
     return words[:1].upper() + words[1:].lower()
@@ -46,8 +46,6 @@ def value_text(measure: str, value) -> str:
         return f"{value:.0f} s"
     if measure == SPLIT:
         return f"{100 * value:.0f} %"
-    if measure == WAIT:
-        return f"{value:.0f} over 2 cycles"
     return f"{value:.2f}"
 
 
@@ -85,6 +83,26 @@ def prepare_table(alerts: Optional[dict], signals_df: Optional[pd.DataFrame], re
     return rows[columns].reset_index(drop=True), total
 
 
+def long_wait_table(alerts: Optional[pd.DataFrame], signals_df: Optional[pd.DataFrame], region=None, max_rows: int = 10) -> tuple:
+    """(table rows, total) of the Long Waits section: Signal, Date, Phase and Long Waits (the phase's that day), a signal's rows
+    together, the signal with the most long waits first, with the Ongoing date for held-back repeats."""
+    from .table_generation import _add_ongoing_column, head_by_signal
+    if alerts is None or alerts.empty or signals_df is None:
+        return pd.DataFrame(), 0
+    info = signals_df.assign(DeviceId=signals_df['DeviceId'].astype(str))[['DeviceId', 'Name', 'Region']].drop_duplicates('DeviceId')
+    rows = alerts.assign(DeviceId=alerts['DeviceId'].astype(str)).merge(info, on='DeviceId', how='inner')
+    if region and region != 'All Regions':
+        rows = rows[rows['Region'] == region]
+    if rows.empty:
+        return pd.DataFrame(), 0
+    rows = rows.assign(Signal=rows['Name'], Date=pd.to_datetime(rows['Date']).dt.strftime('%Y-%m-%d'), Phase=rows['Phase'].astype(int),
+                       _total=rows.groupby('DeviceId')['Value'].transform('sum'), **{'Long Waits': rows['Value'].astype(int)})
+    rows = rows.sort_values(['_total', 'Signal', 'Phase'], ascending=[False, True, True])
+    total = len(rows)
+    rows, columns = _add_ongoing_column(head_by_signal(rows, max_rows) if max_rows > 0 else rows, ['Signal', 'Date', 'Phase', 'Long Waits'])
+    return rows[columns].reset_index(drop=True), total
+
+
 def _day(value) -> str:
     stamp = pd.Timestamp(value)
     return f"{stamp:%a} {stamp.month}/{stamp.day}"
@@ -92,12 +110,12 @@ def _day(value) -> str:
 
 def focus_line(alert_type: str, row) -> str:
     """One alert as a Signal Focus line: 'Delay per vehicle on phase 4 rose from 10 s to 25 s on Wed 11/18'."""
-    measure = measure_name(alert_type)
     if alert_type == measure_checks.LONG_WAIT:
         count = int(row['Value'])
         date = pd.to_datetime(row.get('Date'), errors='coerce')
         on = f" on {_day(date.tz_localize(None) if date.tzinfo else date)}" if pd.notna(date) else ''
         return f"Phase {int(row['Phase'])} waited over 1.5 times the cycle length {count} {'time' if count == 1 else 'times'}{on}"
+    measure = measure_name(alert_type)
     before, now = value_text(measure, row.get('Usual')), value_text(measure, row.get('Value'))
     text = f"{measure} on phase {int(row['Phase'])}"
     if before and now:
