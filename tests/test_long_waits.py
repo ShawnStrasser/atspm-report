@@ -18,7 +18,7 @@ def waits(rows):
 def test_three_long_waits_at_a_signal_in_a_day_alert_on_each_phase_that_had_one():
     alerts = long_wait_alerts(waits([(1, 5, '15:15', 2), (1, 1, '06:00', 1), (2, 4, '08:00', 2), (2, 4, '09:00', 0)]), DAY)
     assert alerts[['DeviceId', 'Phase', 'Value']].values.tolist() == [['1', 1, 1.0], ['1', 5, 2.0]]
-    assert alerts.iloc[1]['Text'] == 'Phase 5 waited over twice the cycle length 2 times (3 at the signal that day).'
+    assert alerts.iloc[1]['Text'] == 'Phase 5 waited over 1.5 times the cycle length 2 times (3 at the signal that day).'
 
 
 def test_fewer_than_three_in_a_day_or_on_days_not_judged_do_not_alert():
@@ -36,7 +36,7 @@ def test_stored_rows_from_before_long_waits_and_atspm_without_them_are_quiet():
 def test_a_long_wait_alert_reads_as_a_line_and_a_table_row():
     assert LONG_WAIT in MEASURE_ALERT_TYPES
     row = long_wait_alerts(waits([(1, 5, '15:15', 3)]), DAY).iloc[0]
-    assert measure_section.focus_line(LONG_WAIT, row) == 'Phase 5 waited over twice the cycle length 3 times on Thu 12/17'
+    assert measure_section.focus_line(LONG_WAIT, row) == 'Phase 5 waited over 1.5 times the cycle length 3 times on Thu 12/17'
     table = measure_section.combined({LONG_WAIT: long_wait_alerts(waits([(1, 5, '15:15', 3)]), DAY)})
     assert table[['Measure', 'Change', 'Before', 'Now']].values.tolist() == [['Phase wait', 'Long waits', '', '3 over 2 cycles']]
 
@@ -69,4 +69,4 @@ def test_a_report_with_the_check_on_tells_long_waits_with_the_performance_measur
     assert result['alerts'][LONG_WAIT]['Phase'].tolist() == [1, 5]
     problems = result['signal_problems']
     lines = [line for row in problems[problems['Category'] == MEASURES].itertuples() for line in row.Lines]
-    assert any('Phase 5 waited over twice the cycle length 2 times' in str(line) for line in lines)
+    assert any('Phase 5 waited over 1.5 times the cycle length 2 times' in str(line) for line in lines)

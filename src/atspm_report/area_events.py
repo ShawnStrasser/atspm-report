@@ -6,8 +6,6 @@ stay as judged; this groups their alerts:
 - **Area** (fold_area_events): AREA_SIGNALS or more signals within AREA_MILES of one of them, each with AREA_ZONES or more
   zones stuck on in the same hour. Their detectors leave the fault tables (Status and Issue AREA_EVENT, information) and the
   report prints one line for the event, naming its signals and how many zones each had (AreaText).
-- **Region** (fold_region_drops): advance zones of a region that count far less than the other zones of their own phase in the
-  same three hours, as radar does in heavy rain. Told the same way.
 - **Signal** (mark_signal_events): SIGNAL_DETECTORS or more detectors on SIGNAL_PHASES or more phases of one signal stuck on in
   the same hour read as one row of the fault tables (column SignalEvent, see atspm_detector_health.signal_wide_rows).
 
@@ -25,11 +23,9 @@ import pandas as pd
 
 from .atspm_detector_health import AREA_EVENT, FAULT_STATUSES, MIN_CONFIDENCE, VEHICLE
 from .detector_triage import FAULT_KINDS, OTHER_PHASES, SERVICE_LOST
-from .measure_inputs import holidays
 from .preempt_cascade import signal_neighbours
 
 STUCK_LABELS = tuple(label for label, kind in FAULT_KINDS.items() if kind == 'Stuck on')
-LOW_LABELS = tuple(label for label, kind in FAULT_KINDS.items() if kind in ('Silent', 'Counts low'))
 AREA_MILES = 10.0
 AREA_SIGNALS, AREA_ZONES = 3, 3
 SIGNAL_DETECTORS, SIGNAL_PHASES = 5, 3
@@ -40,13 +36,6 @@ MARGIN = pd.Timedelta(hours=2)
 MEMBER_SHARE, OUTSIDE_MINUTES = 0.8, 60.0
 # On one signal's row, which names its detectors, a zone that came and went again is part of the event with most of its time.
 SIGNAL_SHARE, SIGNAL_OUTSIDE_MINUTES = 0.5, 240.0
-# Advance zones low against their own phase in a region: per block of BLOCK_HOURS, zones under DROP_RATIO of what the phase's
-# other zones give, at least DROP_ZONES of them and DROP_SHARE of the region's, and DROP_REVERSE times as many as the phases
-# whose other zones are the low ones. On 11/1 to 12/28/2026 the share was 1.5 to 4.2% on wet days and up to 1.3% on dry ones.
-BLOCK_HOURS = 3
-DROP_RATIO, DROP_SHARE, DROP_ZONES, DROP_REVERSE = 0.6, 0.015, 10, 2.0
-DROP_MIN_USUAL = 60.0
-DROP_MIN_JUDGED = 30
 EVENT_COLUMNS = ['AreaEvent', 'AreaText']
 
 
@@ -168,9 +157,9 @@ def _fold(alerts: pd.DataFrame, events: list, labels, text, names: dict) -> pd.D
         for index in out.index[~own & out['Status'].isin(FAULT_STATUSES)]:
             device, detector = str(out.at[index, 'DeviceId']), int(out.at[index, 'Detector'])
             if (detector in event['zones'].get(device, ())
-                    and _part_of(out.at[index, 'Periods'], labels, event.get('spans', [(event['start'], event['end'])]))):
+                    and _part_of(out.at[index, 'Periods'], labels, [(event['start'], event['end'])])):
                 out.at[index, 'Status'] = out.at[index, 'Issue'] = AREA_EVENT
-                out.at[index, 'AreaEvent'] = f"{event['start']:%Y-%m-%d %H} {event.get('region', min(event['zones']))}"
+                out.at[index, 'AreaEvent'] = f"{event['start']:%Y-%m-%d %H} {min(event['zones'])}"
                 folded.append(index)
         if folded:
             harmed = (sorted({names.get(d, d) for d in out.loc[folded, 'DeviceId'][out.loc[folded, 'Tier'].eq(OTHER_PHASES)].astype(str)})
@@ -190,64 +179,6 @@ def fold_area_events(alerts: pd.DataFrame, findings: pd.DataFrame, signals: pd.D
         return (f"{_when(event['start'], event['end'])}: {sum(map(len, event['zones'].values()))} detectors stuck on together at "
                 f"{len(event['zones'])} signals in one area: {_named(event['zones'], names)}")
     return _fold(alerts, area_events(findings, signals), STUCK_LABELS, text, names)
-
-
-def region_drops(counts: pd.DataFrame, usual: pd.DataFrame, info: pd.DataFrame, signals: pd.DataFrame) -> list:
-    """The regions' hours in which many advance zones counted under DROP_RATIO of what their phase's other zones give: as
-    area_events, with 'region' and 'judged' (the advance zones with enough traffic to tell). Not on a holiday or the day before,
-    when the approaches change against each other by themselves."""
-    if any(table is None or table.empty for table in (counts, usual, info)):
-        return []
-    info = info[info['Phase'].notna() & info['Function'].notna()].astype({'DeviceId': str, 'Detector': int})
-    c = counts.assign(DeviceId=counts['DeviceId'].astype(str), Detector=counts['Detector'].astype(int), ts=pd.to_datetime(counts['TimeStamp']))
-    off = {pd.Timestamp(day) for day in holidays(c['ts'].min() - pd.Timedelta(days=1), c['ts'].max() + pd.Timedelta(days=2))}
-    off |= {day - pd.Timedelta(days=1) for day in off}
-    c = c[~c['ts'].dt.normalize().isin(off)]
-    if c.empty:
-        return []
-    c = c.assign(block=c['ts'].dt.floor(f'{BLOCK_HOURS}h'), weekend=c['ts'].dt.dayofweek >= 5, clock=c['ts'].dt.strftime('%H:%M:%S'))
-    u = usual.assign(DeviceId=usual['DeviceId'].astype(str), Detector=usual['Detector'].astype(int), clock=usual['clock'].astype(str),
-                     Usual=usual['Total'])[['DeviceId', 'Detector', 'weekend', 'clock', 'Usual']]
-    c = c.merge(u, on=['DeviceId', 'Detector', 'weekend', 'clock']).merge(info[['DeviceId', 'Detector', 'Phase', 'Function']], on=['DeviceId', 'Detector'])
-    zones = c.groupby(['DeviceId', 'Phase', 'Function', 'Detector', 'block'], as_index=False)[['Total', 'Usual']].sum()
-    advance, others = zones[zones['Function'] == 'Advance'], zones[zones['Function'] != 'Advance']
-    others = others.groupby(['DeviceId', 'Phase', 'block'], as_index=False)[['Total', 'Usual']].sum()
-    both = advance.merge(others, on=['DeviceId', 'Phase', 'block'], suffixes=('', '_o'))
-    both = both[(both['Usual'] >= DROP_MIN_USUAL) & (both['Usual_o'] >= DROP_MIN_USUAL)]
-    own, mates = both['Total'] / both['Usual'], both['Total_o'] / both['Usual_o']
-    both = both.assign(low=own < DROP_RATIO * mates.clip(upper=1.0), reverse=mates < DROP_RATIO * own.clip(upper=1.0),
-                       Region=both['DeviceId'].map(dict(zip(signals['DeviceId'].astype(str), signals['Region']))))
-    events = []
-    for region, rows in both.groupby('Region'):
-        found = rows.groupby('block').agg(judged=('low', 'size'), low=('low', 'sum'), reverse=('reverse', 'sum'))
-        found = found[(found['judged'] >= DROP_MIN_JUDGED) & (found['low'] >= DROP_ZONES) & (found['low'] >= DROP_SHARE * found['judged'])
-                      & (found['low'] >= DROP_REVERSE * found['reverse'])]
-        for start in found.index:
-            low = rows[(rows['block'] == start) & rows['low']]
-            zones = low.groupby('DeviceId')['Detector'].agg(set).to_dict()
-            end = start + pd.Timedelta(hours=BLOCK_HOURS)
-            if events and events[-1]['region'] == region and start - events[-1]['end'] <= JOIN_GAP:
-                events[-1]['end'] = end
-                events[-1]['judged'] = max(events[-1]['judged'], int(found.at[start, 'judged']))
-                for device, detectors in zones.items():
-                    events[-1]['zones'].setdefault(device, set()).update(detectors)
-            else:
-                events.append({'region': region, 'start': start, 'end': end, 'zones': zones, 'judged': int(found.at[start, 'judged'])})
-    return events
-
-
-def fold_region_drops(alerts: pd.DataFrame, counts: pd.DataFrame, usual: pd.DataFrame, info: pd.DataFrame, signals: pd.DataFrame) -> pd.DataFrame:
-    """The health alerts with the advance zones of a region's drop (region_drops) as information rows: 'Thu 12/24 06:00 to 15:00: 21
-    of the 760 advance detectors of Region 1 counted under 60% of what their phases' other detectors gave, as in heavy rain: ...'."""
-    if alerts is None or alerts.empty:
-        return alerts
-    names = _names(signals)
-
-    def text(event):
-        return (f"{_when(event['start'], event['end'])}: {sum(map(len, event['zones'].values()))} of the {event['judged']:,} advance "
-                f"detectors of {event['region']} counted under {DROP_RATIO:.0%} of what their phases' other detectors gave, as in heavy "
-                f"rain: {_named(event['zones'], names)}")
-    return _fold(alerts, region_drops(counts, usual, info, signals), LOW_LABELS, text, names)
 
 
 def mark_signal_events(alerts: pd.DataFrame, findings: pd.DataFrame, info: pd.DataFrame) -> pd.DataFrame:

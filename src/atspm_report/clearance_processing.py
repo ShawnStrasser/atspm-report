@@ -246,6 +246,9 @@ def process_clearance_intervals(
     if df.empty:
         return _empty_alerts()
 
+    yellow_min = float(config.get("clearance_yellow_min_seconds", 3.5))
+    tolerance = float(config.get("clearance_tolerance_seconds", 0.1))
+    df = _join_repeated_overlap_yellows(df, valid_overlap_greens, yellow_min - tolerance)
     df = _drop_overlap_yellows_without_preceding_green(df, valid_overlap_greens)
     if df.empty:
         return _empty_alerts()
@@ -273,9 +276,7 @@ def process_clearance_intervals(
         if df.empty:
             return _empty_alerts()
 
-    yellow_min = float(config.get("clearance_yellow_min_seconds", 3.5))
     red_min = float(config.get("clearance_red_min_seconds", 0.5))
-    tolerance = float(config.get("clearance_tolerance_seconds", 0.1))
     overlap_fixed_median_max = float(config.get("overlap_fixed_median_max_seconds", 6.0))
     overlap_fixed_within = float(config.get("overlap_fixed_within_seconds", 2.0))
     overlap_fixed_ratio = float(config.get("overlap_fixed_within_ratio", 0.95))
@@ -288,7 +289,7 @@ def process_clearance_intervals(
     } if max_enabled else {})
 
     # The phase yellows an overlap's yellow can come with (_usual_by_phase)
-    phase_yellows = (df.loc[(df["EventClass"] == "Yellow") & df["IsValid"].astype(bool), ["DeviceId", "StartTime", "EventValue"]]
+    phase_yellows = (df.loc[(df["EventClass"] == "Yellow") & df["IsValid"].astype(bool), ["DeviceId", "StartTime", "EventValue", "Duration"]]
                      .rename(columns={"EventValue": "WithPhase"}).dropna().sort_values("StartTime"))
     group_cols = ["DeviceId", "EventClass", "EventValue"]
     df = _movements_that_can_alert(df, group_cols, yellow_min, red_min, tolerance, max_seconds)
@@ -404,21 +405,33 @@ WITH_PHASE_SECONDS = 0.25
 
 
 def _usual_by_phase(group, durations, median_duration, phase_yellows, floor):
-    """Each overlap yellow's usual length: that of the phase yellow it starts with, or None when the device logged no
-    phase yellow. A flashing yellow arrow overlap ends with one yellow after its protected green and another with the
-    opposing through, so it may have two usual lengths, but each phase only one: the median of the overlap's yellows
-    with that phase, when there are SECOND_USUAL_MIN_COUNT of them, SECOND_USUAL_MIN_SHARE of all, and it is not under
-    floor (the minimum yellow). Any other yellow is judged against the overlap's median."""
-    mine = phase_yellows[phase_yellows["DeviceId"] == group["DeviceId"].iloc[0]][["StartTime", "WithPhase"]]
+    """Each overlap yellow's usual length: the closest of those of the phase yellows it starts with, or None when the device
+    logged no phase yellow. An overlap may end with several phases, and with two of them at once, so it is judged against
+    every phase whose yellow starts within WITH_PHASE_SECONDS. A phase's usual lengths are the median of the overlap's yellows
+    with that phase (SECOND_USUAL_MIN_COUNT of them, SECOND_USUAL_MIN_SHARE of all) and the median of the phase's own yellow.
+    None under floor (the minimum yellow) counts. A yellow with no such phase is judged against the overlap's median."""
+    mine = phase_yellows[phase_yellows["DeviceId"] == group["DeviceId"].iloc[0]]
     if mine.empty:
         return None
-    rows = pd.DataFrame({"StartTime": group["StartTime"].to_numpy(), "Duration": durations.to_numpy(), "_i": range(len(group))})
-    matched = pd.merge_asof(rows.sort_values("StartTime"), mine, on="StartTime", direction="nearest",
-                            tolerance=pd.Timedelta(seconds=WITH_PHASE_SECONDS)).sort_values("_i")
-    usual = matched.groupby("WithPhase")["Duration"].agg(["median", "size"])
-    usual = usual[(usual["size"] >= SECOND_USUAL_MIN_COUNT) & (usual["size"] >= SECOND_USUAL_MIN_SHARE * len(rows))
-                  & (usual["median"] >= floor - FLOAT_EPSILON)]["median"]
-    return pd.Series(matched["WithPhase"].map(usual).fillna(median_duration).to_numpy(), index=group.index)
+    length = durations.to_numpy(dtype=float)
+    own = mine.groupby("WithPhase")["Duration"].agg(["median", "size"])
+    own = own[(own["size"] >= SECOND_USUAL_MIN_COUNT) & (own["median"] >= floor - FLOAT_EPSILON)]["median"]
+    best = np.full(len(group), np.nan)
+    rows = pd.DataFrame({"StartTime": group["StartTime"].to_numpy(), "_i": range(len(group))}).sort_values("StartTime")
+    for phase, yellows in mine.groupby("WithPhase"):
+        near = pd.merge_asof(rows, yellows[["StartTime", "WithPhase"]], on="StartTime", direction="nearest",
+                             tolerance=pd.Timedelta(seconds=WITH_PHASE_SECONDS))
+        i = near.loc[near["WithPhase"].notna(), "_i"].to_numpy()
+        if not len(i):
+            continue
+        usual = [float(own[phase])] if phase in own.index else []
+        with_phase = float(np.median(length[i]))
+        if len(i) >= SECOND_USUAL_MIN_COUNT and len(i) >= SECOND_USUAL_MIN_SHARE * len(group) and with_phase >= floor - FLOAT_EPSILON:
+            usual.append(with_phase)
+        for value in usual:
+            closer = np.isnan(best[i]) | (np.abs(length[i] - value) < np.abs(length[i] - best[i]))
+            best[i[closer]] = value
+    return pd.Series(np.where(np.isnan(best), median_duration, best), index=group.index)
 
 
 def usual_durations(durations, least: float = 0.0) -> list:
@@ -677,6 +690,26 @@ def _drop_overlap_yellows_absorbing_red(
     if drop_index.empty:
         return clearance_rows
     return clearance_rows.drop(index=drop_index)
+
+
+def _join_repeated_overlap_yellows(clearance_rows: pd.DataFrame, valid_overlap_greens: pd.DataFrame, floor: float) -> pd.DataFrame:
+    """Measure an overlap yellow the controller logged twice from its first record to the end of the second.
+
+    Only the yellow after the overlap's green, ending under floor (the shortest allowed yellow) at a second yellow record of the
+    same overlap with nothing of it in between. The second record has no green before it and is dropped later."""
+    key = ["DeviceId", "EventValue"]
+    yellows = clearance_rows.loc[clearance_rows["EventClass"] == "Overlap Yellow", key + ["StartTime", "EndTime", "Duration"]]
+    short = yellows[yellows["Duration"] < floor - FLOAT_EPSILON].reset_index()
+    greens = valid_overlap_greens[key + ["EndTime"]].drop_duplicates().rename(columns={"EndTime": "StartTime"})
+    second = yellows.rename(columns={"StartTime": "EndTime", "EndTime": "SecondEnd", "Duration": "SecondDuration"})
+    both = short.merge(greens, on=key + ["StartTime"]).merge(second, on=key + ["EndTime"])
+    both = both[both["SecondEnd"] > both["EndTime"]].drop_duplicates("index").set_index("index")
+    if both.empty:
+        return clearance_rows
+    clearance_rows = clearance_rows.copy()
+    clearance_rows.loc[both.index, "EndTime"] = both["SecondEnd"]
+    clearance_rows.loc[both.index, "Duration"] = both["Duration"] + both["SecondDuration"]
+    return clearance_rows
 
 
 def _drop_overlap_yellows_without_preceding_green(

@@ -6,7 +6,7 @@ import pytest
 from atspm_report.atspm_detector_health import listed_alerts, signal_wide_rows
 from atspm_report.detector_triage import (
     DATA_ONLY, HARM_PROBABILITY, NOT_MEASURED, OTHER_PHASES, SERVICE_LOST, attach_triage, effect_probability, impact_label, rank_detectors,
-    silent_ped_phases, usual_detector_counts,
+    same_fault_days, silent_ped_phases, usual_detector_counts,
 )
 from atspm_report.table_generation import (
     MAX_MERGED_HEIGHT, TABLE_AVAILABLE_HEIGHT, TABLE_AVAILABLE_WIDTH, _blocks_that_fit, create_reportlab_table, prepare_atspm_detector_health_table,
@@ -421,3 +421,16 @@ def test_usual_counts_give_the_usual_range_of_the_days_before_the_window():
     usual = usual_detector_counts(counts, before='2026-11-05')
     row = usual.iloc[0]
     assert row['Samples'] == 4 and row['Lo'] == pytest.approx(10.4) and row['Hi'] == pytest.approx(29.6)   # the fault day is left out
+
+
+def test_days_with_the_same_fault_are_no_normal_days():
+    minutes = pd.DataFrame({'DeviceId': 'A', 'DetectorType': 'Vehicle', 'Detector': 5, 'BadMinutes': 1440.0,
+                            'Date': [day for day in WEEKDAYS if day < pd.Timestamp('2026-10-26')]})
+    row = rank([FAULT], steady, fault_days=same_fault_days(minutes)).iloc[0]
+    assert row.Tier == NOT_MEASURED
+    assert impact_label(row) == 'Not measured: the detector already had this fault on the days used for comparison'
+    # three days or more from before the fault began: compared with those
+    assert rank([FAULT], steady, fault_days=same_fault_days(minutes.iloc[4:])).iloc[0].Tier == DATA_ONLY
+    # another detector's faults, or short ones, change nothing
+    assert rank([FAULT], steady, fault_days=same_fault_days(minutes.assign(Detector=6))).iloc[0].Tier == DATA_ONLY
+    assert same_fault_days(minutes.assign(BadMinutes=60.0)).empty

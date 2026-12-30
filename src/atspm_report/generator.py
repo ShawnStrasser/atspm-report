@@ -121,9 +121,9 @@ from .phase_conflict_processing import (
     validate_timeline,
 )
 from .detector_triage import (
-    WEEKEND_HISTORY_DAYS, attach_triage, false_call_days, rank_detectors, silent_ped_phases, usual_detector_counts,
+    WEEKEND_HISTORY_DAYS, attach_triage, false_call_days, rank_detectors, same_fault_days, silent_ped_phases, usual_detector_counts,
 )
-from .area_events import fold_area_events, fold_region_drops, mark_signal_events
+from .area_events import fold_area_events, mark_signal_events
 from .dead_detectors import carried_dead_detectors, carry_tiers
 from .signal_focus import (
     ALARMS as FOCUS_ALARMS,
@@ -847,8 +847,6 @@ class ReportGenerator:
               per detector; needs Latitude and Longitude in signals (area_events). Default: True
             - signal_event_row_enabled (bool): 5 or more detectors on 3 or more phases of a signal stuck on in the same hours
               are one row (area_events). Default: True
-            - region_rain_line_enabled (bool): The advance zones of a region that count under 60% of what their phases' other
-              detectors give, many at the same time (radar in heavy rain), are one line (area_events). Default: False
             - coordination_clock_check_enabled (bool): Alert a signal whose clock is off against nearby signals' (its
               emergency vehicle calls line up with theirs a fixed time apart, as after a missed clock change); reads
               the stored preempt calls and needs Latitude/Longitude. Default: True
@@ -881,7 +879,7 @@ class ReportGenerator:
               after a change exist). Needs platoon_ratio and coordination_agg over the 23 days before the report day.
               Default: False
             - long_wait_check_enabled (bool): A signal with 3 or more long waits in a day over all its phases
-              (measure_checks.long_wait_alerts: phase_wait's TotalLongWaits, atspm's called waits over twice the cycle
+              (measure_checks.long_wait_alerts: phase_wait's TotalLongWaits, atspm's called waits over 1.5 times the cycle
               length, not passed by and not running free), one row per phase that had one. Default: False
             - measure_check_days (int): Most days those three checks judge in one run: the report day and the earlier
               days the last report did not cover (by the detector health history, as its window), so a Monday run after
@@ -1040,8 +1038,6 @@ class ReportGenerator:
             # One line for a fault over an area, one row for one over a signal (area_events). On since 2026-12-29 (user).
             'area_event_line_enabled': True,
             'signal_event_row_enabled': True,
-            # Radar losing vehicles in the rain: off, seen on too few wet days.
-            'region_rain_line_enabled': False,
             'joke_index': None,
             'custom_logo_path': None,
             # Preempt numbers that are railroad preempts. Rail calls get the
@@ -1833,17 +1829,15 @@ class ReportGenerator:
                     holidays_as_weekends=self.config['holidays_compared_with_weekends'],
                     false_calls=false_call_days(updated_atspm_minutes, atspm_info)
                     if self.config['usual_greens_without_false_calls'] else None,
+                    fault_days=same_fault_days(updated_atspm_minutes),
                 )
                 atspm_alerts = attach_triage(atspm_alerts, carry_tiers(triage_rows, carried))
                 silent_phases = silent_ped_phases(pedestrian, terminations, has_data, atspm_alerts['Date'].max())
-            # Faults with one cause told once: over an area, a region's advance zones, a whole signal.
+            # Faults with one cause told once: over an area, a whole signal.
             if not atspm_alerts.empty:
                 health_findings = atspm_findings_frame(_to_pandas(atspm_detector_findings))
                 if self.config['area_event_line_enabled']:
                     atspm_alerts = fold_area_events(atspm_alerts, health_findings, signals)
-                if self.config['region_rain_line_enabled']:
-                    atspm_alerts = fold_region_drops(atspm_alerts, _to_pandas(detector_counts), _to_pandas(detector_usual_counts),
-                                                     atspm_info, signals)
                 if self.config['signal_event_row_enabled']:
                     atspm_alerts = mark_signal_events(atspm_alerts, health_findings, atspm_info)
             new_alerts[ATSPM_DETECTOR_HEALTH] = atspm_alerts

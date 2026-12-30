@@ -109,3 +109,36 @@ def test_generate_tells_it_then_holds_it_back_as_ongoing():
     assert second['alerts']['clearance_intervals'].empty
     held = second['held_back_alerts']['clearance_intervals']
     assert len(held) == 1 and held.iloc[0]['MaxSeconds'] == 6.0
+
+
+def _overlap(ends):
+    """Overlap 9 of signal 1, a minute apart: each (yellows logged one after the other, [(phase, its yellow) that end with it])."""
+    rows = []
+    for i, (yellows, phases) in enumerate(ends):
+        t = pd.Timestamp('2026-05-26 14:00:00') + pd.Timedelta(minutes=i)
+        rows.append((t - pd.Timedelta(seconds=20), t, 'Overlap Green', 9))
+        rows += [(t, t + pd.Timedelta(seconds=length), 'Yellow', phase) for phase, length in phases]
+        for length in yellows:
+            rows.append((t, t + pd.Timedelta(seconds=length), 'Overlap Yellow', 9))
+            t += pd.Timedelta(seconds=length)
+    frame = pd.DataFrame(rows, columns=['StartTime', 'EndTime', 'EventClass', 'EventValue'])
+    return frame.assign(DeviceId='1', IsValid=True, Duration=(frame['EndTime'] - frame['StartTime']).dt.total_seconds())
+
+
+def _overlap_alerts(ends):
+    found = process_clearance_intervals(_overlap(ends))
+    return found[found['EventClass'] == 'Overlap Yellow']
+
+
+def test_an_overlap_yellow_may_match_either_phase_it_ends_with():
+    usual = [([4.0], [(2, 4.0)])] * 30 + [([3.5], [(3, 3.5)])] * 6
+    assert _overlap_alerts(usual + [([3.5], [(2, 4.0), (3, 3.5)]), ([4.0], [(2, 4.0), (3, 3.5)])]).empty
+    assert _overlap_alerts(usual + [([3.0], [(3, 3.5)])]).iloc[0].ShortCount == 1   # under the minimum: always told
+    assert _overlap_alerts(usual + [([3.5], [(2, 4.0)])]).iloc[0].ShortCount == 1
+
+
+def test_a_yellow_logged_twice_is_measured_from_its_first_record():
+    usual = [([3.5], [(5, 3.5)])] * 20
+    assert _overlap_alerts(usual + [([0.5, 3.0], [(5, 3.5)])]).empty
+    short = _overlap_alerts(usual + [([0.1, 3.0], [(5, 3.5)])]).iloc[0]
+    assert short.ShortCount == 1 and short.RepresentativeShortDuration == pytest.approx(3.1)

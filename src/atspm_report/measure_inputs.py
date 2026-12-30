@@ -29,7 +29,7 @@ import duckdb
 import numpy as np
 import pandas as pd
 
-from .duckdb_utils import is_relation, to_pandas
+from .duckdb_utils import columns as table_columns, is_relation, to_pandas
 
 STOP_BAR, ADVANCE, COUNT = 'stop bar', 'advance', 'count'
 ZONE_OF_FUNCTION = {'Presence': STOP_BAR, 'Advance': ADVANCE}
@@ -239,6 +239,29 @@ def _rollup(table, select: str, group: str, start, end, devices=None, days=None)
     finally:
         con.close()
 
+
+def coordinated_phases(coordination, start, end, devices=None, days=None) -> pd.DataFrame:
+    """The coordinated phases of each signal's patterns (DeviceId, Pattern, Phase), from coordination_agg's CoordPhases (the
+    phases that began coordination in the bin, event 152): those in COORD_PHASE_SHARE or more of the bins of the pattern's most
+    frequent one. A signal and pattern without rows here logged none. Empty without the column (atspm before it)."""
+    empty = pd.DataFrame({'DeviceId': pd.Series(dtype=str), 'Pattern': pd.Series(dtype='int64'), 'Phase': pd.Series(dtype='int64')})
+    if not present(coordination) or not {'Pattern', 'CoordPhases'} <= set(table_columns(coordination)):
+        return empty
+    rows = _rollup(coordination, 'CAST(DeviceId AS VARCHAR) AS DeviceId, Pattern, CAST(CoordPhases AS VARCHAR) AS phases, count(*) AS n',
+                   '1, 2, 3', start, end, devices, days)
+    rows = rows[rows['phases'].notna() & rows['Pattern'].notna()]
+    if rows.empty:
+        return empty
+    rows = rows.assign(Phase=rows['phases'].str.split(',')).explode('Phase').astype({'Phase': 'int64', 'Pattern': 'int64'})
+    rows = rows.groupby(['DeviceId', 'Pattern', 'Phase'], as_index=False)['n'].sum()
+    often = rows['n'] >= COORD_PHASE_SHARE * rows.groupby(['DeviceId', 'Pattern'])['n'].transform('max')
+    return rows.loc[often, ['DeviceId', 'Pattern', 'Phase']].reset_index(drop=True)
+
+
+# A phase is coordinated in a pattern with this share of the bins of its most frequent coordinated phase; where a signal logs
+# none (event 152), the phases usually coordinated are.
+COORD_PHASE_SHARE = 0.2
+USUAL_COORDINATED = (2, 6)
 
 HOUR = "time_bucket(INTERVAL 1 HOUR, TimeStamp)"
 QUEUE_DELAY = 'Queue_Delay_Seconds'

@@ -173,8 +173,10 @@ def load_inputs(con, report_date, *, signals: pd.DataFrame, config: Optional[dic
     data['phase_wait'] = _frame(con, f'SELECT TimeStamp, DeviceId, Phase, AvgPhaseWait, MaxPhaseWait, TotalSkips, {long_waits} '
                                      f'FROM "{t["phase_wait"]}" WHERE TimeStamp >= ? AND TimeStamp < ? ORDER BY TimeStamp',
                                 [skip_start, end], timezone)
+    # CoordPhases from atspm that writes the coordinated phases of each bin
+    coord_phases = ', CoordPhases' if _has_column(con, t['coordination_agg'], 'CoordPhases') else ''
     data['coordination_agg'] = _cycle_lengths(_frame(
-        con, f'SELECT TimeStamp, DeviceId, Pattern, CycleLength, ActualCycleLength, ActualOffset FROM "{t["coordination_agg"]}" '
+        con, f'SELECT TimeStamp, DeviceId, Pattern, CycleLength, ActualCycleLength, ActualOffset{coord_phases} FROM "{t["coordination_agg"]}" '
              'WHERE TimeStamp >= ? AND TimeStamp < ? ORDER BY TimeStamp', [skip_start, end], timezone))
     classes = ', '.join('?' * len(TIMELINE_HISTORY_CLASSES))
     data['timeline'] = _frame(
@@ -197,7 +199,8 @@ def load_inputs(con, report_date, *, signals: pd.DataFrame, config: Optional[dic
             data['weekend_history'] = _weekend_history(con, t, findings, start, skip_start, report_end, detector_health_days,
                                                        int(settings['weekend_history_days']), timezone)
     for name, (table, wanted) in {
-        'split_failures': (t['split_failures'], ['Green_Time', 'Split_Failure', 'Cycles', 'Green_Occupancy', 'Red_Occupancy']),
+        'split_failures': (t['split_failures'], ['Green_Time', 'Split_Failure', 'Cycles', 'Green_Occupancy', 'Red_Occupancy',
+                                                 'Gap_Outs', 'Gap_Out_Failures']),
         'arrival_on_green': (t['platoon_ratio'], ['Total_Actuations', 'Percent_AOG']),
         'platoon_ratio': (t['platoon_ratio'], ['Total_Actuations', 'Green_Actuations', 'Green_Seconds']),
         # Queue_Delay_Seconds only with atspm's queue model (queue_model=True)

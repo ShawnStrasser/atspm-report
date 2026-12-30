@@ -97,7 +97,7 @@ def focus_line(alert_type: str, row) -> str:
         count = int(row['Value'])
         date = pd.to_datetime(row.get('Date'), errors='coerce')
         on = f" on {_day(date.tz_localize(None) if date.tzinfo else date)}" if pd.notna(date) else ''
-        return f"Phase {int(row['Phase'])} waited over twice the cycle length {count} {'time' if count == 1 else 'times'}{on}"
+        return f"Phase {int(row['Phase'])} waited over 1.5 times the cycle length {count} {'time' if count == 1 else 'times'}{on}"
     before, now = value_text(measure, row.get('Usual')), value_text(measure, row.get('Value'))
     text = f"{measure} on phase {int(row['Phase'])}"
     if before and now:

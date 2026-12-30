@@ -138,6 +138,7 @@ DELAY_CHANGE_MIN_VEHICLES = 60      # in the period of the day, its fault-free h
 # Lasting fall in platoon ratio: coordinated hours only, from PLATOON_FROM
 PLATOON_CHANGE_SCORE_THRESHOLD = 15.0
 PLATOON_CHANGE_MIN_FALL = 0.2
+PLATOON_RANDOM = 1.0               # traffic arriving at random: a fall that stays at or over it is not told
 PLATOON_CHANGE_MIN_ARRIVALS = 300
 PLATOON_CHANGE_MIN_HOURS = 4        # coordinated, fault-free hours in the day (a signal coordinated an hour or two is noise)
 
@@ -443,12 +444,22 @@ def _coordinated_hours(coordination, start, end, devices) -> pd.DataFrame:
     return hours[['DeviceId', 'hr']].assign(hr=pd.to_datetime(hours['hr']).astype('datetime64[us]'))
 
 
+def _on_coordinated_phases(rows: pd.DataFrame, coordination, start, end, devices) -> pd.DataFrame:
+    """The rows (DeviceId, Phase) of the phases each signal coordinates in any of its patterns, 2 and 6 where it logs none."""
+    named = mi.coordinated_phases(coordination, start, end, devices)
+    keys = set(zip(named['DeviceId'], named['Phase']))
+    logged = set(named['DeviceId'])
+    return rows[[(device, int(phase)) in keys if device in logged else int(phase) in mi.USUAL_COORDINATED
+                 for device, phase in zip(rows['DeviceId'].astype(str), rows['Phase'])]]
+
+
 def _daily_platoon(platoon_ratio, start, end, faults, devices, coordination=None) -> pd.DataFrame:
-    """Each phase's daily platoon ratio from its coordinated hours only (none without coordination), from PLATOON_FROM."""
+    """Each coordinated phase's daily platoon ratio from its coordinated hours only (none without coordination), from
+    PLATOON_FROM."""
     start = max(pd.Timestamp(start), PLATOON_FROM)
     if start >= pd.Timestamp(end):
         return pd.DataFrame()
-    hours = mi.hourly_platoon(platoon_ratio, start, end, devices)
+    hours = _on_coordinated_phases(mi.hourly_platoon(platoon_ratio, start, end, devices), coordination, start, end, devices)
     coordinated = _coordinated_hours(coordination, start, end, devices)
     if hours.empty or coordinated.empty:
         return pd.DataFrame()
@@ -545,6 +556,8 @@ def trend_alerts(kind: str, table, report_day, faults: Optional[pd.DataFrame] = 
     several = ((up_recent >= rise) & (up_recent / (sd * np.sqrt(1.0 / scored['nr'] + 1.0 / scored['nb'])) >= z)
                & (up_day >= rise) & (scored['rmin'] - scored['bm'] >= rise / 2))
     hits = scored.assign(one_day=one_day)[one_day | several]
+    if not split:   # a ratio still at random arrivals or better is no problem to tell
+        hits = hits[-np.where(hits['one_day'], hits['dv'], hits['rm']) < PLATOON_RANDOM]
     if hits.empty:
         return _empty()
     sign = 1.0 if split else -1.0
@@ -766,7 +779,7 @@ def platoon_change_alerts(platoon_ratio, report_day, faults: Optional[pd.DataFra
     start = max(start, PLATOON_FROM)
     if start >= end:
         return _empty()
-    hours = mi.hourly_platoon(platoon_ratio, start, end, devices)
+    hours = _on_coordinated_phases(mi.hourly_platoon(platoon_ratio, start, end, devices), coordination, start, end, devices)
     coordinated = _coordinated_hours(coordination, start, end, devices)
     if hours.empty or coordinated.empty:
         return _empty()
@@ -790,7 +803,7 @@ def platoon_change_alerts(platoon_ratio, report_day, faults: Optional[pd.DataFra
                          Date=pd.to_datetime(daily['Date']).astype('datetime64[us]'))
     daily = daily[~daily['Date'].dt.date.isin(off) & daily['v'].notna()]
     found = _lasting_changes(daily, ['DeviceId', 'Phase'], changes, PLATOON_CHANGE_SCORE_THRESHOLD,
-                             lambda b, a: b - a >= PLATOON_CHANGE_MIN_FALL)
+                             lambda b, a: (b - a >= PLATOON_CHANGE_MIN_FALL) & (a < PLATOON_RANDOM))
     if still_on:
         found = _still_changed(found, daily, ['DeviceId', 'Phase'])
     if found.empty:
@@ -836,7 +849,7 @@ def long_wait_alerts(phase_wait, report_day, devices: Optional[list] = None, che
     found = found[found['Date'] == found.groupby('DeviceId')['Date'].transform('max')]
     out = pd.DataFrame({
         'DeviceId': found['DeviceId'].values, 'Date': found['Date'].values, 'Phase': found['Phase'].astype(int).values,
-        'Text': [f"Phase {int(r.Phase)} waited over twice the cycle length {int(r.n)} {'time' if r.n == 1 else 'times'} "
+        'Text': [f"Phase {int(r.Phase)} waited over 1.5 times the cycle length {int(r.n)} {'time' if r.n == 1 else 'times'} "
                  f"({int(r.total)} at the signal that day)." for r in found.itertuples()],
         'Hours': [[] for _ in range(len(found))], 'Value': found['n'].astype(float).values, 'Usual': None})
     return _latest_per_phase([out[ALERT_COLUMNS]], report_day)

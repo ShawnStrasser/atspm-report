@@ -67,6 +67,8 @@ WEEKEND_HISTORY_DAYS = 42
 # Service lost is judged without the normal days on which a detector of the phase was stuck on or counted too high for this
 # many minutes: the greens of those days were its false calls, not traffic.
 FALSE_CALL_MINUTES = 60.0
+# A day the row's own detector was already at fault for this many minutes (atspm_detector_minutes, BadMinutes) is no normal day.
+SAME_FAULT_MINUTES = 360.0
 MIN_NORMAL_COVER = 0.8  # a normal day holds at least this share of the fault's clock bins
 COFAULT_SHARE = 0.25    # another phase with its own fault in this share of the row's bins is left out: its change may be its own
 # Tier A, vehicle: only a phase that almost disappears can be told from chance.
@@ -129,6 +131,7 @@ NAMED_PHASES = 3
 SILENT_EXPECTED_PRESSES = 30.0
 SILENT_MIN_DAY_BINS = 80
 
+SAME_FAULT = 'the detector already had this fault on the days used for comparison'
 SERVICE_LOST, OTHER_PHASES, DATA_ONLY, NOT_MEASURED = 'Service lost', 'Harm to other phases', 'Data only', 'Not measured'
 # How the report says it: a phase that stopped being served is the most urgent problem it tells (user, 2026-11-23).
 # Only of a phase that got no green at all; one that got a few is SERVED_LESS_WORDS (user, 2026-12-15).
@@ -251,10 +254,11 @@ def _judged_bins(con) -> None:
 
 
 def _prepare(con, findings, detectors, ped_inputs, terminations, phase_wait, has_data, pedestrian, usual_counts, coordination,
-             window_start, window_end, baseline_days, wait_days, holiday_days=(), weekend_days=0, false_calls=None):
+             window_start, window_end, baseline_days, wait_days, holiday_days=(), weekend_days=0, false_calls=None, fault_days=None):
     """The tables of the comparison on con: fr rows, fb their bins, jb the bins they are judged on, pb the phases' bins, tr
     traffic, coord coordinated hours, dt the days' types, fc the phases' days of false calls (false_calls: DeviceId, Phase,
-    Date). holiday_days: the dates compared as weekends. The tables hold weekend days back to weekend_days before the window."""
+    Date), ff the days (dy) a row's own detector was already at fault (fault_days: DeviceId, DetectorType, Detector, Date).
+    holiday_days: the dates compared as weekends. The tables hold weekend days back to weekend_days before the window."""
     start, end = f"TIMESTAMP '{pd.Timestamp(window_start)}'", f"TIMESTAMP '{pd.Timestamp(window_end)}'"
     con.register('findings_in', findings)
     con.register('detectors_in', detectors)
@@ -297,6 +301,13 @@ def _prepare(con, findings, detectors, ped_inputs, terminations, phase_wait, has
     con.register('false_calls_in', false_calls)
     con.execute("""CREATE TEMP TABLE fc AS SELECT DISTINCT m.did, f.Phase::SMALLINT AS Phase, cast(f.Date AS DATE) AS dy
                    FROM false_calls_in f JOIN dmap m USING (DeviceId) WHERE f.Phase IS NOT NULL""")
+
+    fault_days = fault_days if fault_days is not None and not fault_days.empty else pd.DataFrame({
+        'DeviceId': pd.Series(dtype=str), 'DetectorType': pd.Series(dtype=str), 'Detector': pd.Series(dtype='int64'),
+        'Date': pd.Series(dtype='datetime64[us]')})
+    con.register('fault_days_in', fault_days)
+    con.execute(f"""CREATE TEMP TABLE ff AS SELECT DISTINCT r.rid, cast(f.Date AS DATE) AS dy
+                    FROM fault_days_in f JOIN fr r USING (DeviceId, DetectorType, Detector) WHERE f.Date < {start}""")
 
     history = f"TimeStamp >= {start} - INTERVAL {max(baseline_days, weekend_days)} DAY AND TimeStamp < {end}"
     con.register('terminations_in', terminations)
@@ -363,7 +374,8 @@ def _compare(con, wait_start) -> None:
        FROM found GROUP BY ALL""")
     con.execute(f"""CREATE TEMP TABLE norm AS
        WITH fd AS (SELECT rid, fday, Phase, nb FROM per_day WHERE dy = fday),
-       o0 AS (SELECT o.* FROM per_day o JOIN fd f USING (rid, fday, Phase) WHERE o.dy <> o.fday AND o.nb >= {MIN_NORMAL_COVER} * f.nb
+       o0 AS (SELECT o.* FROM per_day o JOIN fd f USING (rid, fday, Phase) ANTI JOIN ff ON ff.rid = o.rid AND ff.dy = o.dy
+              WHERE o.dy <> o.fday AND o.nb >= {MIN_NORMAL_COVER} * f.nb
               -- weekend days: twice the days wanted, so that weeks long past do not decide which of the latest are odd
               QUALIFY NOT o.rest OR row_number() OVER (PARTITION BY rid, fday, use, Phase ORDER BY o.dy DESC) <= {2 * WEEKEND_DAYS}),
        -- a day far off the others in the phase's own greens (the detector's own earlier faults, false calls) is no normal
@@ -400,7 +412,7 @@ def _compare(con, wait_start) -> None:
        SELECT d.rid, d.fday, d.Phase, d.dy, d.dy = d.fday AS fault, d.wait, d.dy >= DATE '{wait_start}' OR d.rest AS waits,
               100.0 * d.maxouts / nullif(d.services, 0) AS pct, coalesce(v.veh, 0) AS veh
        FROM per_day d JOIN (SELECT rid, fday, Phase, nb FROM per_day WHERE dy = fday) f USING (rid, fday, Phase)
-       LEFT JOIN veh v USING (rid, fday, Phase)
+       LEFT JOIN veh v USING (rid, fday, Phase) ANTI JOIN ff ON ff.rid = d.rid AND ff.dy = d.dy
        WHERE d.dy = d.fday OR (d.use <> 1 AND d.nb >= {MIN_NORMAL_COVER} * f.nb)
        QUALIFY NOT d.rest OR d.dy = d.fday OR row_number() OVER (PARTITION BY d.rid, d.fday, d.Phase, d.dy = d.fday ORDER BY d.dy DESC) <= {WEEKEND_DAYS}""")
     # hours and services: of the days with a normal for the service, as their usual greens (sn); hours_m, services_m and sn_m: of
@@ -783,7 +795,7 @@ def _tiers(rows: pd.DataFrame, phases: pd.DataFrame, days: float, daily: pd.Data
         if pd.isna(row['Phase']):
             tier, why = NOT_MEASURED, 'phase unknown'
         elif measured_days == 0:
-            tier, why = NOT_MEASURED, 'no normal to compare'
+            tier, why = NOT_MEASURED, SAME_FAULT if row['same_fault'] else 'no normal to compare'
         elif vehicle and (0.0 if pd.isna(found['sn_m']) else found['sn_m']) < UNMEASURED_NORMAL_SERVICES and xveh < HARM_VEHICLE_HOURS_PER_DAY:
             tier, why = NOT_MEASURED, 'too few services'
         if wait_harm or max_out_harm:
@@ -954,13 +966,24 @@ def false_call_days(minutes: Optional[pd.DataFrame], detectors: pd.DataFrame) ->
     return found[found['Phase'].notna()][columns].drop_duplicates().reset_index(drop=True)
 
 
+def same_fault_days(minutes: Optional[pd.DataFrame]) -> pd.DataFrame:
+    """The days (DeviceId, DetectorType, Detector, Date) a detector or button was at fault for SAME_FAULT_MINUTES or more, from the
+    daily minutes (atspm_detector_minutes, BadMinutes)."""
+    columns = ['DeviceId', 'DetectorType', 'Detector', 'Date']
+    if minutes is None or minutes.empty:
+        return pd.DataFrame(columns=columns)
+    days = minutes[pd.to_numeric(minutes['BadMinutes'], errors='coerce') >= SAME_FAULT_MINUTES]
+    return days[columns].astype({'DeviceId': str, 'Detector': 'int64'}).drop_duplicates().reset_index(drop=True)
+
+
 def rank_detectors(findings: pd.DataFrame, detectors: pd.DataFrame, terminations: TableLike, phase_wait: TableLike,
                    has_data: TableLike, report_day, days: int = 3, baseline_days: int = 18, wait_days: int = 11,
                    pedestrian: TableLike = None, ped_inputs: pd.DataFrame = None, usual_counts: pd.DataFrame = None,
                    coordination: TableLike = None, approach_delay: TableLike = None, arrival_on_green: TableLike = None,
                    measure_faults: pd.DataFrame = None, delay_notes: Optional[list] = None,
                    weekend_history: Optional[dict] = None, weekend_history_days: int = WEEKEND_HISTORY_DAYS,
-                   holidays_as_weekends: bool = True, false_calls: pd.DataFrame = None) -> pd.DataFrame:
+                   holidays_as_weekends: bool = True, false_calls: pd.DataFrame = None,
+                   fault_days: pd.DataFrame = None) -> pd.DataFrame:
     """One row per flagged detector or ped button at its most urgent fault, most urgent first (RANK_COLUMNS).
 
     findings: the health findings of the window. detectors: detector_info() rows (DeviceId, Detector, Phase, Function).
@@ -972,7 +995,8 @@ def rank_detectors(findings: pd.DataFrame, detectors: pd.DataFrame, terminations
     weekend_history (optional): {terminations, has_data, phase_wait, pedestrian} of the weekend days and holidays before those
     tables' first day, back to weekend_history_days before the window. holidays_as_weekends: a holiday (measure_inputs.holidays)
     and the day before have their greens compared with weekend days and holidays, and are no weekday's normal. false_calls: false_call_days(),
-    the days whose greens are left out of a phase's usual ones when service lost is judged.
+    the days whose greens are left out of a phase's usual ones when service lost is judged. fault_days: same_fault_days(), the days
+    before the window on which a detector was already at fault: none is a normal day for that detector's own row.
     delay_notes: a list to which each harmed phase's (DeviceId, Detector, Phase, how it was told) is added, for review.
     """
     empty = pd.DataFrame(columns=RANK_COLUMNS)
@@ -1007,9 +1031,10 @@ def rank_detectors(findings: pd.DataFrame, detectors: pd.DataFrame, terminations
                  frames['terminations'], frames['phase_wait'], frames['has_data'], frames['pedestrian'], frames['usual_counts'],
                  frames['coordination'], window_start, window_end, baseline_days, wait_days,
                  holidays(window_start - pd.Timedelta(days=max(baseline_days, weekend_days)), window_end) if holidays_as_weekends else (),
-                 weekend_days, false_calls)
+                 weekend_days, false_calls, fault_days)
         _compare(con, wait_start)
         rows = con.execute("""SELECT r.DeviceId, r.DetectorType, r.Detector, r.Kind, r.Phase, r.rid, r.Confidence, j.grp, j.alone, c.coord_share,
+                                     r.rid IN (SELECT rid FROM ff) AS same_fault,
                                      (SELECT count(*) FROM fb b WHERE b.rid = r.rid) / 4.0 AS fault_hours
                               FROM fr r JOIN judged j USING (rid) LEFT JOIN own_c c USING (rid) WHERE r.rid IN (SELECT rid FROM fb)""").df()
         phases = con.execute("SELECT * FROM pr_flag").df()

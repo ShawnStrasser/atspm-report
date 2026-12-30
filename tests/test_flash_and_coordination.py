@@ -25,10 +25,10 @@ def _events(device, rows):
                          'EventId': [r[1] for r in rows], 'Parameter': [r[2] for r in rows]})
 
 
-def _coordinated(device, start_h=6.0, end_h=10.0, late=None, walk_over=None, preempt=False):
+def _coordinated(device, start_h=6.0, end_h=10.0, late=None, walk_over=None, preempt=False, cycle=100):
     """A signal running pattern 1 (100 s cycle, offset 20) from start_h; late(k): seconds cycle k starts after its local
     zero; walk_over(k): phase 4 serves its walk and runs 15 s past its split in cycle k (the next one starts 10 s late)."""
-    t0, cycle, offset = start_h * 3600 + 0.1, 100, 20
+    t0, offset = start_h * 3600 + 0.1, 20
     rows = [(t0, 131, 1), (t0, 132, cycle), (t0, 133, offset)] + [(t0, 133 + p, SPLITS[(p - 1) % 4 + 1]) for p in range(1, 9)]
     grid = offset + np.arange(int(np.ceil((t0 - offset) / cycle)), int((end_h * 3600 - offset) // cycle)) * cycle
     over = [bool(walk_over and walk_over(k)) for k in range(len(grid))]
@@ -114,7 +114,8 @@ def test_coordination_holding_finds_walk_overruns_and_a_slow_transition_on_one_m
                                               'coordination in step. The phase 4 ped runs past its split: '
                                               'pattern 1 (100 s cycle) was out of step on ')
     assert found.loc['11', 'Issue'] == 'slow transition' and found.loc['11', 'Grade'] == 'review'
-    assert found.loc['11', 'Text'] == 'Pattern 1 took 24 minutes to get back in step after the change at 11/23 06:00.'
+    assert found.loc['11', 'Text'] == ('Pattern 1 was out of step for 23 minutes after the change at 11/23 06:00, '
+                                         'back in step at 06:24.')
 
 
 def test_connection_mode_reads_the_raw_events_only_when_switched_on():
@@ -147,3 +148,31 @@ def test_a_walk_past_its_split_every_cycle_is_named_only_with_walk_every_cycle()
     assert after.loc['20', 'Cause'] == 'oversized ped' and after.loc['20', 'WalkPhase'] == 4
     assert after.loc['20', 'Text'].startswith('Frequent oversized ped services, consider covering the ped with splits to keep '
                                               'coordination in step. The phase 4 ped runs past its split: ')
+
+
+def test_a_signal_that_changes_its_cycle_inside_a_pattern_gets_one_row_a_day():
+    # The cycle goes from 100 to 120 s at 8:00 with no new pattern, and the signal follows.
+    first = _coordinated('30', end_h=8.0)
+    second = [(t, e, 120 if e == 316 else p) for t, e, p in _coordinated('30', start_h=8.0, end_h=10.0, cycle=120) if e not in (131, 133)]
+    assert holding_findings(_events('30', first + second), DAY).empty
+    # Late cycles for most of an hour: the share of the day and the longest spell, in one row.
+    late = [(t, e, p) for t, e, p in _coordinated('30', start_h=8.0, end_h=10.0, cycle=120, late=lambda k: 40 * (k % 2) if k >= 5 else 0)
+            if e not in (131, 133)]
+    found = holding_findings(_events('30', first + late), DAY)
+    assert len(found) == 1 and found.iloc[0].Cause == 'cycle changes' and 20 <= found.iloc[0].PctOutOfStep <= 40
+    assert found.iloc[0].Text.startswith('Out of step ') and 'changes its cycle length inside its patterns' in found.iloc[0].Text
+
+
+def test_with_master_zeros_a_cycle_is_out_of_step_only_when_the_local_zero_is_off_and_a_second_record_agrees():
+    zeros = [(t, 320, 0) for t in np.arange(6 * 3600, 10 * 3600, 100.0)]                # the 100 s cycle's master zeros
+    steady = _coordinated('40') + zeros
+    # The logged cycle length is wrong on every third cycle, the local zeros are in place: in step.
+    wrong_length = [(t, e, p + 9 * (int(t) // 100 % 3 == 0)) if e == 316 else (t, e, p) for t, e, p in steady]
+    assert holding_findings(_events('40', wrong_length), DAY).empty
+    # Every third local zero 11 s late with the yellows and the logged length in place: in step.
+    late_zero = [(t + 11 * (int(t) // 100 % 3 == 0), e, p) if e == 150 else (t, e, p) for t, e, p in steady]
+    assert holding_findings(_events('40', late_zero), DAY).empty
+    # Local zero, length and yellow all off for most of the morning: told.
+    off = _coordinated('40', late=lambda k: 40 * (k % 2)) + zeros
+    found = holding_findings(_events('40', off), DAY)
+    assert found['Issue'].tolist() == ['not holding coordination'] and found.iloc[0].Method == 'local zero'

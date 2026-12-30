@@ -245,9 +245,9 @@ def split_table(days=21, last=0.70, usual=0.10, cycles=100, wobble=0.01, night=0
 
 
 def coordination(start='2026-11-20', days=21, pattern=1, cycle=100):
-    """coordination_agg of signal A: one plan and cycle length every 15 minutes."""
+    """coordination_agg of signal A: one plan and cycle length every 15 minutes, coordinated on phase 4."""
     stamps = pd.date_range(start, periods=days * 96, freq='15min')
-    return pd.DataFrame({'TimeStamp': stamps, 'DeviceId': 'A', 'Pattern': pattern, 'CycleLength': cycle})
+    return pd.DataFrame({'TimeStamp': stamps, 'DeviceId': 'A', 'Pattern': pattern, 'CycleLength': cycle, 'CoordPhases': '4'})
 
 
 COORDINATED = coordination()
@@ -615,3 +615,12 @@ def test_a_tie_between_plans_is_broken_the_same_way_every_time():
     found = {len(mc._coordinated_hours(hours.sample(frac=1, random_state=i), pd.Timestamp('2026-12-01'), pd.Timestamp('2026-12-02'), None))
              for i in range(3)}
     assert len(found) == 1 and found <= {0, n}
+
+
+def test_only_the_coordinated_phases_and_a_ratio_under_1_are_told():
+    pr, plan = platoon_step(), coordination('2026-11-16', 18)
+    assert len(mc.platoon_change_alerts(pr, '2026-12-03', coordination=plan)) == 1
+    assert mc.platoon_change_alerts(pr, '2026-12-03', coordination=plan.assign(CoordPhases='2,6')).empty
+    assert mc.platoon_change_alerts(pr, '2026-12-03', coordination=plan.assign(CoordPhases=None)).empty   # none logged: 2 and 6
+    assert len(mc.platoon_change_alerts(pr.assign(Phase=6), '2026-12-03', coordination=plan.assign(CoordPhases=None))) == 1
+    assert mc.platoon_change_alerts(platoon_step(usual=1.6, after=1.1), '2026-12-03', coordination=plan).empty

@@ -2,7 +2,7 @@
 
 import pandas as pd
 
-from atspm_report.area_events import area_events, area_lines, fold_area_events, fold_region_drops, mark_signal_events
+from atspm_report.area_events import area_events, area_lines, fold_area_events, mark_signal_events
 from atspm_report.atspm_detector_health import AREA_EVENT, listed_alerts, signal_wide_rows
 from atspm_report.detector_triage import DATA_ONLY, OTHER_PHASES, SERVICE_LOST
 from atspm_report.signal_focus import collect_problems
@@ -105,31 +105,3 @@ def test_five_detectors_on_two_phases_or_four_keep_their_rows():
         marked = mark_signal_events(alerts_of(findings), findings, info)
         assert 'SignalEvent' not in marked or marked['SignalEvent'].isna().all()
         assert len(signal_wide_rows(marked)) == len(zones)
-
-
-def rain(low, day='2026-12-19'):
-    """40 signals with an advance zone (1) and a stop-bar zone (2) on phase 2, 40 vehicles a quarter hour; the first `low` advance zones
-    count 10 from 06:00 to 09:00."""
-    devices = [str(k) for k in range(40)]
-    bins = pd.date_range(day, periods=96, freq='15min')
-    counts = pd.DataFrame([(ts, device, zone, 10 if zone == 1 and int(device) < low and 6 <= ts.hour < 9 else 40)
-                           for ts in bins for device in devices for zone in (1, 2)], columns=['TimeStamp', 'DeviceId', 'Detector', 'Total'])
-    usual = pd.DataFrame([(device, zone, weekend, ts.time(), 40.0) for ts in bins for device in devices for zone in (1, 2) for weekend in (True, False)],
-                         columns=['DeviceId', 'Detector', 'weekend', 'clock', 'Total'])
-    info = pd.DataFrame([(device, zone, 2.0, function) for device in devices for zone, function in ((1, 'Advance'), (2, 'Presence'))],
-                        columns=['DeviceId', 'Detector', 'Phase', 'Function'])
-    signals = pd.DataFrame({'DeviceId': devices, 'Name': [f'2B{int(d):03}-St' for d in devices], 'Region': 'Region 1'})
-    start = pd.Timestamp(day)
-    findings = pd.DataFrame([{**finding('0', 1, '19 06:00', '19 09:00', 'counts dropped'), 'Start': start + pd.Timedelta(hours=6), 'End': start + pd.Timedelta(hours=9)},
-                             {**finding('1', 1, '19 06:00', '19 23:00', 'counts dropped'), 'Start': start + pd.Timedelta(hours=6), 'End': start + pd.Timedelta(hours=23)}])
-    return fold_region_drops(alerts_of(findings), counts, usual, info, signals), signals
-
-
-def test_advance_zones_low_together_are_one_line_for_the_region():
-    folded, signals = rain(12)
-    assert folded['Issue'].tolist() == [AREA_EVENT, 'fault']                            # the second went on for hours after
-    assert area_lines(folded, signals)[0].startswith(
-        "Sat 12/19 06:00 to 09:00: 12 of the 40 advance detectors of Region 1 counted under 60% of what their phases' other detectors gave, as in "
-        'heavy rain: 2B000 (1), 2B001 (1)')
-    assert (rain(5)[0]['Issue'] == 'fault').all()
-    assert (rain(12, '2026-12-24')[0]['Issue'] == 'fault').all()                        # never on a holiday or the day before

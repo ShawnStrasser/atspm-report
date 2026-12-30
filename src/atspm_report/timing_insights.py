@@ -4,9 +4,8 @@ user on the gap timing work list).
 Six checks, each its own table at the bottom of the report:
 
   Premature Gap-Out           the phase gaps out with a split failure: the gap time is too short or the detection is not
-                              working. In each 15-minute bin, the bin's split failures (at most its gap-outs) count as at
-                              a gap-out in the share its gap-outs have of its greens; a bin of gap-outs only counts them
-                              all. Listed when PREMATURE_SHARE of its gap-outs end in a split failure over the judged days
+                              working. The failed gap-outs are atspm's Gap_Out_Failures; a bin without them counts its
+                              split failures (at most its gap-outs) in the share its gap-outs have of its greens. Listed when PREMATURE_SHARE of its gap-outs end in a split failure over the judged days
                               and on PREMATURE_DAYS of them (each with PREMATURE_MIN_GAPOUTS gap-outs or more), and
                               PREMATURE_PER_DAY or more of them a day.
   Maxing Out despite Low Demand  the phase runs to its limit without the traffic for it.
@@ -21,7 +20,8 @@ phase in that state STATE_HOURS hours a day or more on STATE_DAYS of the days:
 
   on recall     the phase ran to its limit on RECALL_LIMIT of its greens with ped service on under half of them. Data
                 only: the controllers' recall settings are never read.
-  coordinated   phases 2 and 6 while the signal runs a pattern with a cycle length. A coordinated phase is held to its
+  coordinated   the phases the signal logs as coordinated (event 152; 2 and 6 where it logs none) while it runs a
+                pattern with a cycle length. A coordinated phase is held to its
                 force-off by design, so Maxing Out despite Low Demand and Max Recall leave it out (Premature Gap-Out does not).
   barrier partner  phases 2 and 6, 4 and 8 end at the barrier together (standard ring and barrier phasing: ring 1 is
                 phases 1 to 4, ring 2 is 5 to 8; 1, 2, 5, 6 one side of the barrier, 3, 4, 7, 8 the other). A phase
@@ -301,6 +301,7 @@ def _counts_on_days(actuations, zones: pd.DataFrame, days: list) -> pd.DataFrame
 def _hours_sql(has_pattern: bool) -> list:
     """Statements building s (one row per signal, phase, day and hour with its measures and states) and its inputs."""
     free_pattern = " AND Pattern NOT IN (254, 255)" if has_pattern else ''
+    pattern = 'mode(Pattern ORDER BY Pattern)' if has_pattern else 'NULL::BIGINT'
     return [
         """CREATE TEMP TABLE tb AS
            SELECT CAST(DeviceId AS VARCHAR) AS DeviceId, CAST(Phase AS INTEGER) AS Phase, TimeStamp AS ts,
@@ -310,28 +311,37 @@ def _hours_sql(has_pattern: bool) -> list:
            FROM term_in GROUP BY ALL""",
         f"""CREATE TEMP TABLE cb AS
             SELECT CAST(DeviceId AS VARCHAR) AS DeviceId, time_bucket(INTERVAL 15 MINUTE, TimeStamp) AS ts,
-                   bool_or(coalesce(CycleLength, 0) > 0{free_pattern}) AS coord
+                   bool_or(coalesce(CycleLength, 0) > 0{free_pattern}) AS coord, {pattern} AS pat
             FROM co_in GROUP BY ALL""",
         """CREATE TEMP TABLE pb AS
            SELECT CAST(DeviceId AS VARCHAR) AS DeviceId, CAST(Phase AS INTEGER) AS Phase,
                   time_bucket(INTERVAL 15 MINUTE, TimeStamp) AS ts, sum(PedServices) AS ped
            FROM ped_in GROUP BY ALL""",
         # every 15-minute bin of the judged days (Downstream Bottleneck reads them all)
-        """CREATE TEMP TABLE bins AS
+        f"""CREATE TEMP TABLE bins AS
            SELECT CAST(s.DeviceId AS VARCHAR) AS DeviceId, CAST(s.Phase AS INTEGER) AS Phase, s.TimeStamp AS ts,
                   CAST(s.TimeStamp AS DATE) AS day, hour(s.TimeStamp) AS hr, s.Green_Time AS green, s.Green_Occupancy AS gor,
                   s.Split_Failure AS sf, s.Cycles AS cyc, coalesce(t.gap, 0) AS gap, coalesce(t.mx, 0) AS mx,
-                  coalesce(t.fo, 0) AS fo, coalesce(p.ped, 0) AS ped, NOT coalesce(c.coord, FALSE) AS free
+                  coalesce(t.fo, 0) AS fo, coalesce(p.ped, 0) AS ped, NOT coalesce(c.coord, FALSE) AS free,
+                  -- a green that ended by a gap-out and those of them that failed: atspm's own count where the signal logs its
+                  -- gap-outs, else the failures in the share its gap-outs have of its greens
+                  CASE WHEN s.Gap_Outs > 0 THEN s.Gap_Outs ELSE coalesce(t.gap, 0) END AS go,
+                  CASE WHEN s.Gap_Outs > 0 THEN s.Gap_Out_Failures
+                       ELSE least(s.Split_Failure, coalesce(t.gap, 0)) * t.gap / nullif(t.gap + t.mx + t.fo, 0) END AS sf_go,
+                  CASE WHEN logged.DeviceId IS NULL THEN s.Phase IN {measure_inputs.USUAL_COORDINATED} ELSE k.Phase IS NOT NULL END AS coph
            FROM sf_in s
            LEFT JOIN tb t ON t.DeviceId = CAST(s.DeviceId AS VARCHAR) AND t.Phase = s.Phase AND t.ts = s.TimeStamp
            LEFT JOIN pb p ON p.DeviceId = CAST(s.DeviceId AS VARCHAR) AND p.Phase = s.Phase AND p.ts = s.TimeStamp
            LEFT JOIN cb c ON c.DeviceId = CAST(s.DeviceId AS VARCHAR) AND c.ts = s.TimeStamp
+           LEFT JOIN coph_in k ON k.DeviceId = CAST(s.DeviceId AS VARCHAR) AND k.Pattern = c.pat AND k.Phase = s.Phase
+           LEFT JOIN (SELECT DISTINCT DeviceId, Pattern FROM coph_in) logged
+                  ON logged.DeviceId = CAST(s.DeviceId AS VARCHAR) AND logged.Pattern = c.pat
            WHERE s.Cycles > 0""",
         f"""CREATE TEMP TABLE h AS
             SELECT DeviceId, Phase, day, hr, time_bucket(INTERVAL 1 HOUR, min(ts)) AS hts,
                    sum(cyc) AS cyc, sum(gap) AS gap, sum(mx) AS mx, sum(fo) AS fo, sum(sf) AS sf, sum(ped) AS ped,
                    sum(gor * cyc) / sum(cyc) AS gor, min(gor) AS gor_min, avg(free::INT) >= 0.5 AS free,
-                   sum(least(sf, gap) * gap / nullif(gap + mx + fo, 0)) AS sf_go
+                   sum(go) AS go, sum(sf_go) AS sf_go, avg(coph::INT) >= 0.5 AS coph
             FROM bins WHERE hr >= {HOUR_FROM} AND hr < {HOUR_TO}
             GROUP BY DeviceId, Phase, day, hr HAVING sum(cyc) >= {MIN_HOUR_CYCLES}""",
         f"DELETE FROM h WHERE gor_min >= {STUCK_OCCUPANCY}",
@@ -344,7 +354,7 @@ def _hours_sql(has_pattern: bool) -> list:
         """CREATE TEMP TABLE s AS
            SELECT h.*, (h.mx + h.fo) / nullif(h.gap + h.mx + h.fo, 0) AS lim, h.sf / h.cyc AS sfr,
                   h.ped < 0.5 * h.cyc AND (h.mx + h.fo) / nullif(h.gap + h.mx + h.fo, 0) >= {recall} AS on_recall,
-                  NOT h.free AND h.Phase IN (2, 6) AS coord,
+                  NOT h.free AND h.coph AS coord,
                   CASE WHEN h.Phase IN (2, 4, 6, 8) AND v.Phase IS NOT NULL THEN v.Phase END AS tied,
                   (h.Phase - 1) // 4 AS ring, ((h.Phase - 1) % 4) // 2 AS side
            FROM h LEFT JOIN served v ON v.DeviceId = h.DeviceId AND v.Phase = CASE h.Phase WHEN 2 THEN 6 WHEN 6 THEN 2
@@ -460,8 +470,11 @@ def _with_days(alerts: pd.DataFrame, judged: pd.DataFrame) -> pd.DataFrame:
 def _green_use(split_failures, terminations, judged, devices, pedestrian, coordination_agg, actuations, detectors, faults,
                checks: set, capacity_cycle: bool = False) -> pd.DataFrame:
     """The alerts of the checks from split failures and terminations (all but Poor Progression), with ChartData."""
-    sf = _read(split_failures, ['TimeStamp', 'DeviceId', 'Phase', 'Green_Time', 'Green_Occupancy', 'Split_Failure', 'Cycles'],
+    sf = _read(split_failures, ['TimeStamp', 'DeviceId', 'Phase', 'Green_Time', 'Green_Occupancy', 'Split_Failure', 'Cycles',
+                                'Gap_Outs', 'Gap_Out_Failures'],
                judged, devices, required=['Green_Time', 'Green_Occupancy', 'Split_Failure', 'Cycles'])
+    if 'Gap_Outs' not in sf.columns:   # atspm before it counted them
+        sf = sf.assign(Gap_Outs=float('nan'), Gap_Out_Failures=float('nan'))
     term = _read(terminations, ['TimeStamp', 'DeviceId', 'Phase', 'PerformanceMeasure', 'Total'], judged, devices)
     if sf.empty or term.empty:
         return _empty()
@@ -469,7 +482,7 @@ def _green_use(split_failures, terminations, judged, devices, pedestrian, coordi
            if measure_inputs.present(pedestrian) else
            pd.DataFrame({'TimeStamp': pd.Series(dtype='datetime64[us]'), 'DeviceId': pd.Series(dtype=str),
                          'Phase': pd.Series(dtype='int64'), 'PedServices': pd.Series(dtype=float)}))
-    coord = (_read(coordination_agg, ['TimeStamp', 'DeviceId', 'CycleLength', 'Pattern'], judged, devices, required=['CycleLength'])
+    coord = (_read(coordination_agg, ['TimeStamp', 'DeviceId', 'CycleLength', 'Pattern', 'CoordPhases'], judged, devices, required=['CycleLength'])
              if measure_inputs.present(coordination_agg) else
              pd.DataFrame({'TimeStamp': pd.Series(dtype='datetime64[us]'), 'DeviceId': pd.Series(dtype=str),
                            'CycleLength': pd.Series(dtype=float)}))
@@ -489,6 +502,7 @@ def _green_use(split_failures, terminations, judged, devices, pedestrian, coordi
     try:
         con.register('faults', faults)
         _judged_on(con, judged, sf_in=sf, term_in=term, ped_in=ped, co_in=coord)
+        con.register('coph_in', measure_inputs.coordinated_phases(coord, judged['day'].min(), judged['day'].max() + pd.Timedelta(days=1)))
         for statement in _hours_sql('Pattern' in coord.columns):
             con.execute(statement)
         served = con.execute("SELECT * FROM served").df()
@@ -509,7 +523,7 @@ def _green_use(split_failures, terminations, judged, devices, pedestrian, coordi
                 SELECT DeviceId, Phase, count(*) AS days_seen, sum(hrs) AS hours FROM d GROUP BY ALL HAVING count(*) >= {STATE_DAYS}""").df()
             flags.append(found.assign(Check=check))
         premature = con.execute(f"""
-            WITH d AS (SELECT DeviceId, Phase, day, sum(gap) AS n, sum(sf_go) AS k FROM s GROUP BY ALL),
+            WITH d AS (SELECT DeviceId, Phase, day, sum(go) AS n, sum(sf_go) AS k FROM s GROUP BY ALL),
             nd AS (SELECT DeviceId, count(*) AS nd FROM judged GROUP BY ALL)
             SELECT DeviceId, Phase, count(*) FILTER (WHERE n >= {PREMATURE_MIN_GAPOUTS} AND k / n >= {PREMATURE_SHARE}) AS days_seen,
                    sum(k) AS k, sum(n) AS n

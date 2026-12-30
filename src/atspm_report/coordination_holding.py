@@ -6,7 +6,8 @@ Judged per cycle from the programmed plan, not from the controller's transition 
 often stays logged for hours while the signal is in step.
 
 * Plan = a pattern change (131 with its cycle 132, offset 133 (else the 318 logged each cycle) and programmed splits
-  134-149) up to the next one. The plan before the first 131 is unknown and left out; in connection mode the plan events
+  134-149) up to the next one, or to a new cycle length or offset logged inside the pattern. A signal that changes its cycle
+  length inside a pattern gets one row a day: the share of time out of step (from 20%) and the longest spell. The plan before the first 131 is unknown and left out; in connection mode the plan events
   of the day before the report day are read too (PLAN_LEAD_DAYS), so the plan running at midnight is known. Coordinated =
   cycle > 0, pattern not 254 / 255, and an actual cycle logged within a cycle: MaxTime's 316 (not logged while it runs
   free); without 316 (Econolite), the time from one local zero (150 = 5, logged by both once per coordinated cycle) to
@@ -23,13 +24,16 @@ often stays logged for hours while the signal is in step.
   then out of step when the inference says so or its 316 differs from the programmed cycle by more than 2 s. Otherwise
   the 316 alone decides (method '316', or 'local zero' without 316). With 316, a plan whose inferred out-of-step share
   (10+ steady cycles) is more than 10 points from the 316 share is judged by the 316 alone (method '316').
+* A signal that logs its master zero (320, MaxTime) is judged by its local zeros instead ('local zero'): out of step when the
+  local zero is more than 2 s off the last master zero + offset and a second record agrees (316 not the programmed cycle, or
+  no coordinated phase yellow at its usual place). A 316 alone, or a late start of the main street green alone, does not count.
 * (a) Not holding coordination, per pattern: steady cycles (10+ min after a plan change; 36+ over 1 h+) out of step on
   20 %+ (urgent at 33 %+: at least one cycle in three). Cause: a non-coordinated phase served its walk and ran past its
   programmed split (+2 s) in the cycle or the two before (no inference: served its walk in the cycle) on 50 %+ of the
   out-of-step cycles (10+) and 1.5x as often as before in-step cycles ('oversized ped', named phase), else a preempt (102) or TSP
   check-in (112) there on 50 %+ of them.
-* (b) Slow transition: after a change into a coordinated plan, 10+ min (urgent at 30+) until the first 3 in-step cycles
-  in a row. Not reported for a pattern already reported under (a). StillOutAtEnd: no 3 in-step cycles in a row before
+* (b) Slow transition: after a change into a coordinated plan, 10+ min (urgent at 30+) of cycles out of step before the first
+  3 in-step cycles in a row. Not reported for a pattern already reported under (a). StillOutAtEnd: no 3 in-step cycles in a row before
   the plan (or the data) ended; Minutes is then the time to that end.
 """
 
@@ -45,6 +49,7 @@ CATEGORY = 'Coordination'
 NOT_HOLDING, SLOW_TRANSITION = 'not holding coordination', 'slow transition'
 # The cause named when a side phase's walk runs past its split (user, 2026-12-10).
 OVERSIZED_PED = 'oversized ped'
+CYCLE_CHANGES = 'cycle changes'     # the signal changes its cycle length inside its patterns: one row a day
 URGENT, REVIEW = 'urgent', 'review'
 PLAN_EVENT_IDS = tuple(range(131, 150))
 EVENT_IDS = (1, 8, 11, 21, 102, 112) + PLAN_EVENT_IDS + (150, 152, 316, 318, 320)
@@ -68,17 +73,25 @@ WITH ev AS MATERIALIZED (
   WHERE (ts >= {start} AND ts < {end}) OR (code BETWEEN 131 AND 149 AND ts >= {lead} AND ts < {start})),
 dev AS (SELECT d, MIN(ts) FILTER (WHERE ts >= {start}) AS first_ts, MAX(ts) AS last_ts, bool_or(code = 316) AS has316
         FROM ev GROUP BY d),
-p AS (SELECT d, ts, MAX(param) FILTER (WHERE code = 131) AS pattern, MAX(param) FILTER (WHERE code = 132) AS cyc,
-             MAX(param) FILTER (WHERE code = 133) AS ofs
-      FROM ev WHERE code IN (131, 132, 133) GROUP BY d, ts HAVING COUNT(*) FILTER (WHERE code = 131) > 0),
-seg AS (SELECT p.d, p.ts AS seg_ts, p.pattern, COALESCE(p.cyc, 0) AS cyc, p.ofs,
-               LAG(p.pattern) OVER (PARTITION BY p.d ORDER BY p.ts) AS prev_pat,
-               COALESCE(LEAD(p.ts) OVER (PARTITION BY p.d ORDER BY p.ts), dv.last_ts) AS seg_end
-        FROM p JOIN dev dv ON dv.d = p.d),
-seg2 AS (SELECT *, SUM(CASE WHEN pattern IS DISTINCT FROM prev_pat THEN 1 ELSE 0 END) OVER (PARTITION BY d ORDER BY seg_ts) AS sid
+pe AS (SELECT d, ts, MAX(param) FILTER (WHERE code = 131) AS pattern, MAX(param) FILTER (WHERE code = 132) AS cyc,
+              MAX(param) FILTER (WHERE code = 133) AS ofs FROM ev WHERE code BETWEEN 131 AND 149 GROUP BY d, ts),
+pb AS (SELECT *, COUNT(pattern) OVER (PARTITION BY d ORDER BY ts) AS blk, pattern IS NOT NULL AS has131 FROM pe),
+-- every plan record; what a record inside a pattern does not log stays as the pattern's last
+p AS (SELECT d, ts, has131, MIN(ts) OVER (PARTITION BY d, blk) AS blk_ts, MAX(pattern) OVER (PARTITION BY d, blk) AS pattern,
+             LAST_VALUE(cyc IGNORE NULLS) OVER wb AS cyc, LAST_VALUE(ofs IGNORE NULLS) OVER wb AS ofs
+      FROM pb WHERE blk > 0 WINDOW wb AS (PARTITION BY d, blk ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)),
+seg AS (SELECT p.d, p.ts AS seg_ts, p.blk_ts, p.has131, p.pattern, COALESCE(p.cyc, 0) AS cyc, p.ofs,
+               LAG(p.pattern) OVER w AS prev_pat, LAG(COALESCE(p.cyc, 0)) OVER w AS prev_cyc, LAG(p.ofs) OVER w AS prev_ofs,
+               COALESCE(LEAD(p.ts) OVER w, dv.last_ts) AS seg_end
+        FROM p JOIN dev dv ON dv.d = p.d WINDOW w AS (PARTITION BY p.d ORDER BY p.ts)),
+seg2 AS (SELECT *, SUM((pattern IS DISTINCT FROM prev_pat
+                        OR (NOT has131 AND (cyc IS DISTINCT FROM prev_cyc OR ofs IS DISTINCT FROM prev_ofs)))::INT)
+                   OVER (PARTITION BY d ORDER BY seg_ts) AS sid
          FROM seg),
+-- signals that change their cycle length inside a pattern on the day: one row each (c_rows)
+adapt AS (SELECT DISTINCT d FROM seg2 WHERE NOT has131 AND cyc > 0 AND prev_cyc > 0 AND cyc <> prev_cyc AND seg_ts >= {start}),
 plan0 AS (SELECT d, sid, MIN(seg_ts) AS t0, MAX(seg_end) AS t1, ANY_VALUE(pattern) AS pattern, ARG_MIN(cyc, seg_ts) AS cyc,
-                 ARG_MIN(prev_pat, seg_ts) AS prev_pat, MAX(ofs) AS ofs133
+                 ARG_MIN(prev_pat, seg_ts) AS prev_pat, MAX(ofs) AS ofs133, MIN(blk_ts) AS blk_ts, MAX(seg_ts) AS last_seg
           FROM seg2 GROUP BY d, sid),
 o318 AS (SELECT pl.d, pl.sid, MODE(e.param) AS o FROM ev e JOIN plan0 pl ON e.d = pl.d AND e.ts > pl.t0 AND e.ts <= pl.t1
          WHERE e.code = 318 GROUP BY 1, 2),
@@ -101,7 +114,7 @@ plan AS (SELECT pl.*, COALESCE(pl.ofs133, o.o) AS ofs, COALESCE(z.shift, zl.shif
          LEFT JOIN zlz zl ON zl.d = pl.d),
 cplan AS (SELECT * FROM plan WHERE cyc > 0 AND pattern NOT IN (254, 255)),
 splits AS (SELECT s.d, s.sid, e.code - 133 AS phase, ARG_MAX(e.param, e.ts) AS split
-           FROM ev e JOIN seg2 s ON e.d = s.d AND e.ts >= s.seg_ts AND e.ts < s.seg_ts + INTERVAL 1 SECOND
+           FROM ev e JOIN plan0 s ON e.d = s.d AND e.ts >= s.blk_ts AND e.ts < s.last_seg + INTERVAL 1 SECOND
            WHERE e.code BETWEEN 134 AND 149 GROUP BY 1, 2, 3),
 -- actual cycles: MaxTime's 316; without it, local zero to local zero (150 = 5)
 c316 AS (SELECT d, ts, param::DOUBLE AS actual, LAG(ts) OVER (PARTITION BY d ORDER BY ts) AS cs, NULL::DOUBLE AS span
@@ -175,18 +188,41 @@ dis316 AS (
         FROM c316 c JOIN cplan pl ON c.d = pl.d AND c.ts > pl.t0 + INTERVAL 10 MINUTE AND c.ts <= pl.t1
         WHERE c.cs >= pl.t0 GROUP BY 1, 2) t ON t.d = i.d AND t.sid = i.sid
   WHERE i.n >= 10 AND ABS(i.p - t.p) > 0.10 AND i.d IN (SELECT d FROM dev WHERE has316)),
--- cycles: the inferred ones (anchor = end of the coordinated phase's window), else the 316 cycles
+-- a signal with master zeros (320): out of step = its local zero is more than 2 s off its place (last master zero + programmed
+-- offset) AND a second record agrees: the actual cycle (316) is not the programmed one, or no coordinated phase (152) turned
+-- yellow at its usual place after it (the most common one after the local zeros that are in place)
+mz AS (SELECT DISTINCT d, ts FROM ev WHERE code = 320),
+lzc AS MATERIALIZED (
+  SELECT l.d, pl.sid, pl.cyc, l.ts, l.cs, m.ts AS mts, c.ts > l.cs AND ABS(c.param - pl.cyc) <= 1 AS len_ok,
+         ABS((((epoch(l.ts) - epoch(m.ts) - pl.ofs + pl.cyc / 2.0) % pl.cyc) + pl.cyc) % pl.cyc - pl.cyc / 2.0) > 2 AS lz_off
+  FROM (SELECT d, ts, LAG(ts) OVER (PARTITION BY d ORDER BY ts) AS cs FROM lz) l
+  JOIN cplan pl ON l.d = pl.d AND l.ts > pl.t0 AND l.ts <= pl.t1
+  ASOF JOIN mz m ON m.d = l.d AND m.ts <= l.ts
+  ASOF LEFT JOIN (SELECT * FROM ev WHERE code = 316) c ON c.d = l.d AND c.ts <= l.ts
+  WHERE pl.ofs IS NOT NULL AND epoch(l.ts) - epoch(l.cs) <= 3 * pl.cyc AND epoch(l.ts) - epoch(m.ts) <= 3 * pl.cyc),
+yel AS (SELECT z.d, z.sid, z.ts, z.cyc, z.lz_off, y.param AS phase, ROUND(epoch(y.ts) - epoch(m.ts)) % z.cyc AS pos
+        FROM (SELECT * FROM ev WHERE code = 8) y JOIN c152 k ON k.d = y.d AND k.phase = y.param
+        ASOF JOIN lzc z ON z.d = y.d AND z.ts <= y.ts ASOF JOIN mz m ON m.d = y.d AND m.ts <= y.ts
+        WHERE epoch(y.ts) - epoch(z.ts) <= z.cyc),
+yusual AS (SELECT d, sid, phase, MODE(pos) AS pos FROM yel WHERE NOT lz_off GROUP BY d, sid, phase HAVING COUNT(*) >= 3),
+yok AS (SELECT DISTINCT y.d, y.ts FROM yel y JOIN yusual u ON u.d = y.d AND u.sid = y.sid AND u.phase = y.phase
+        WHERE LEAST(ABS(y.pos - u.pos), y.cyc - ABS(y.pos - u.pos)) <= 2),
+-- cycles: local zero to local zero where there are master zeros; else the inferred ones (anchor = end of the coordinated phase's window), else the 316 cycles
 cyc AS (
+  SELECT z.d, z.sid, z.ts, z.cs, z.lz_off AND (NOT COALESCE(z.len_ok, false) OR k.ts IS NULL) AS is_out, 'local zero' AS method,
+         r.sid IS NOT NULL AS anch
+  FROM lzc z LEFT JOIN yok k ON k.d = z.d AND k.ts = z.ts LEFT JOIN ref0 r ON r.d = z.d AND r.sid = z.sid
+  UNION ALL
   SELECT ac.d, ac.sid, ac.a AS ts, ac.a - to_seconds(ac.cyc) AS cs,
          (NOT ac.instep AND x.sid IS NULL) OR ABS(ac.actual - ac.cyc) > 2 AS is_out,
          CASE WHEN x.sid IS NOT NULL THEN '316' ELSE 'inferred' END AS method, true AS anch
   FROM ac JOIN ref0 r ON r.d = ac.d AND r.sid = ac.sid AND r.phase = ac.phase AND r.h = ac.h
   LEFT JOIN dis316 x ON x.d = ac.d AND x.sid = ac.sid
-  WHERE (epoch(ac.t316) - epoch(ac.a) < ac.cyc OR ac.span <= 3 * ac.cyc)
+  WHERE (epoch(ac.t316) - epoch(ac.a) < ac.cyc OR ac.span <= 3 * ac.cyc) AND ac.d NOT IN (SELECT d FROM mz)
   UNION ALL
   SELECT pl.d, pl.sid, c.ts, c.cs, ABS(c.actual - pl.cyc) > 2, CASE WHEN dv.has316 THEN '316' ELSE 'local zero' END, false
   FROM c316 c JOIN cplan pl ON c.d = pl.d AND c.ts > pl.t0 AND c.ts <= pl.t1 JOIN dev dv ON dv.d = pl.d
-  WHERE c.cs IS NOT NULL AND NOT EXISTS (SELECT 1 FROM ref0 r WHERE r.d = pl.d AND r.sid = pl.sid)),
+  WHERE c.cs IS NOT NULL AND pl.d NOT IN (SELECT d FROM mz) AND NOT EXISTS (SELECT 1 FROM ref0 r WHERE r.d = pl.d AND r.sid = pl.sid)),
 cyc2 AS (SELECT c.*, pl.t0, pl.t1, pl.pattern, pl.cyc AS cycle_s,
                 c.is_out AND NOT COALESCE(LAG(c.is_out) OVER (PARTITION BY c.d, c.sid ORDER BY c.ts), false) AS ep_start
          FROM cyc c JOIN cplan pl ON pl.d = c.d AND pl.sid = c.sid),
@@ -212,7 +248,7 @@ offp AS (
          COUNT(*) AS cycles, COUNT(*) FILTER (WHERE ep_start) AS episodes, COUNT(*) FILTER (WHERE NOT is_out) AS n_in,
          MIN(ts) FILTER (WHERE is_out) AS example_time, MAX(ts) FILTER (WHERE is_out) AS example_end,
          ROUND(100 * AVG(is_out::INT), 0) AS pct_cycles_out
-  FROM steady GROUP BY d, pattern
+  FROM steady WHERE d NOT IN (SELECT d FROM adapt) GROUP BY d, pattern
   HAVING COUNT(*) >= 36 AND SUM(cycle_s) >= 3600 AND AVG(is_out::INT) >= 0.20),
 wstat AS (  -- cycles with a walk that ran past the split (without the inference: a walk) in the cycle or the two before
   SELECT s.d, s.pattern, w.wph, ANY_VALUE(o.n_in) AS n_in, ANY_VALUE(o.cycles - o.n_in) AS n_out,
@@ -242,13 +278,13 @@ a_rows AS (
   FROM offp o LEFT JOIN wbest w ON w.d = o.d AND w.pattern = o.pattern LEFT JOIN pstat p ON p.d = o.d AND p.pattern = o.pattern),
 -- (b) slow transition; a change before the data starts is not seen
 chg AS (SELECT c.* FROM cplan c JOIN dev dv ON dv.d = c.d
-        WHERE c.pattern IS DISTINCT FROM c.prev_pat AND c.t0 >= dv.first_ts
+        WHERE c.pattern IS DISTINCT FROM c.prev_pat AND c.t0 >= dv.first_ts AND c.d NOT IN (SELECT d FROM adapt)
           AND NOT EXISTS (SELECT 1 FROM offp o WHERE o.d = c.d AND o.pattern = c.pattern)),
 run3 AS (SELECT d, sid, ts, cs, SUM((NOT is_out)::INT) OVER w3 AS ok3, COUNT(*) OVER w3 AS n3, MIN(cs) OVER w3 AS run_start
          FROM cyc2 WHERE EXISTS (SELECT 1 FROM chg c WHERE c.d = cyc2.d AND c.sid = cyc2.sid)
          WINDOW w3 AS (PARTITION BY d, sid ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW)),
 settle AS (SELECT r.d, r.sid, MIN(r.run_start) FILTER (WHERE r.ok3 = 3 AND r.n3 = 3) AS settled, COUNT(*) AS ncyc,
-                  CASE WHEN bool_or(x.sid IS NOT NULL) THEN '316'
+                  CASE WHEN r.d IN (SELECT d FROM mz) THEN 'local zero' WHEN bool_or(x.sid IS NOT NULL) THEN '316'
                        WHEN EXISTS (SELECT 1 FROM ref0 f WHERE f.d = r.d AND f.sid = r.sid) THEN 'inferred'
                        WHEN bool_or(dv.has316) THEN '316' ELSE 'local zero' END AS method
            FROM run3 r JOIN dev dv ON dv.d = r.d LEFT JOIN dis316 x ON x.d = r.d AND x.sid = r.sid GROUP BY r.d, r.sid),
@@ -259,10 +295,24 @@ b_rows AS (
          NULL::DOUBLE AS pct_in_step_with_cause, m AS minutes, still_out_at_end
   FROM (SELECT c.d, c.pattern, c.cyc AS cycle_s, c.t0 AS example_time, COALESCE(s.settled, c.t1) AS example_end, s.ncyc AS cycles,
                s.method, s.settled IS NULL AS still_out_at_end,
-               ROUND((epoch(GREATEST(COALESCE(s.settled, c.t1), c.t0)) - epoch(c.t0)) / 60, 1) AS m
+               ROUND(COALESCE((SELECT SUM(epoch(k.ts) - epoch(GREATEST(k.cs, c.t0))) FROM cyc2 k WHERE k.d = c.d AND k.sid = c.sid
+                               AND k.is_out AND k.ts <= COALESCE(s.settled, c.t1)), 0) / 60, 1) AS m
         FROM chg c JOIN settle s ON s.d = c.d AND s.sid = c.sid WHERE s.ncyc >= 5)
-  WHERE m >= 10)
-SELECT * FROM (SELECT * FROM a_rows UNION ALL BY NAME SELECT * FROM b_rows)
+  WHERE m >= 10),
+-- (c) a signal that changes its cycle length inside a pattern: the day's share of time out of step and its longest spell
+spells AS (SELECT d, MIN(cs) AS s, MAX(ts) AS e FROM (
+             SELECT d, ts, cs, is_out, SUM((NOT is_out)::INT) OVER (PARTITION BY d ORDER BY ts ROWS UNBOUNDED PRECEDING) AS spell
+             FROM cyc2 WHERE d IN (SELECT d FROM adapt)) WHERE is_out GROUP BY d, spell),
+c_rows AS (
+  SELECT t.d, CASE WHEN t.pct >= 33 THEN 'problem' ELSE 'worth a look' END AS severity, 'not holding coordination' AS issue,
+         t.pattern, t.cycle_s, x.s AS example_time, x.e AS example_end, t.pct AS pct_off_cycles, t.cycles, t.episodes, t.method,
+         'cycle changes' AS cause, ROUND((epoch(x.e) - epoch(x.s)) / 60, 1) AS minutes
+  FROM (SELECT d, MODE(pattern) AS pattern, MODE(cycle_s) AS cycle_s, COUNT(*) AS cycles, COUNT(*) FILTER (WHERE ep_start) AS episodes,
+               MIN(method) AS method, ROUND(100 * SUM(cycle_s) FILTER (WHERE is_out) / SUM(cycle_s), 0) AS pct
+        FROM cyc2 WHERE d IN (SELECT d FROM adapt) GROUP BY d HAVING SUM(cycle_s) >= 3600) t
+  JOIN (SELECT * FROM spells QUALIFY ROW_NUMBER() OVER (PARTITION BY d ORDER BY epoch(e) - epoch(s) DESC, s) = 1) x ON x.d = t.d
+  WHERE t.pct >= 20)
+SELECT * FROM (SELECT * FROM a_rows UNION ALL BY NAME SELECT * FROM b_rows UNION ALL BY NAME SELECT * FROM c_rows)
 QUALIFY ROW_NUMBER() OVER (PARTITION BY d ORDER BY CASE severity WHEN 'problem' THEN 0 ELSE 1 END, example_time) <= {max_rows}
 ORDER BY d, CASE severity WHEN 'problem' THEN 0 ELSE 1 END, example_time
 """
@@ -295,9 +345,13 @@ def finding_text(row) -> str:
     the split)."""
     if row['Issue'] == SLOW_TRANSITION:
         if row['StillOutAtEnd']:
-            return (f"Pattern {int(row['Pattern'])} was not back in step within {_minutes(row['Minutes'])} of the change at "
-                    f"{_at(row['Start'])}, before the next plan or the end of the data.")
-        return f"Pattern {int(row['Pattern'])} took {_num(row['Minutes'])} minutes to get back in step after the change at {_at(row['Start'])}."
+            return (f"Pattern {int(row['Pattern'])} was out of step for {_minutes(row['Minutes'])} after the change at {_at(row['Start'])}, "
+                    "and not back in step before the next plan or the end of the data.")
+        return (f"Pattern {int(row['Pattern'])} was out of step for {_minutes(row['Minutes'])} after the change at {_at(row['Start'])}, "
+                f"back in step at {pd.Timestamp(row['End']):%H:%M}.")
+    if row['Cause'] == CYCLE_CHANGES:
+        return (f"Out of step {_num(row['PctOutOfStep'])}% of the time it ran coordinated, at most {_minutes(row['Minutes'])} at a "
+                f"time (from {_at(row['Start'])}). The signal changes its cycle length inside its patterns.")
     cycle = f"pattern {int(row['Pattern'])} ({_num(row['CycleSeconds'])} s cycle)"
     out = f"out of step on {_num(row['PctOutOfStep'])}% of cycles from {_at(row['Start'])}"
     if row['Cause'] == OVERSIZED_PED and pd.notna(row['WalkPhase']):
