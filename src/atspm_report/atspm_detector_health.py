@@ -20,7 +20,7 @@ reported while a total stays over its threshold:
 A finding with no time of its own (no daily pattern, busy at night, misses vehicles at night) that
 reaches Confidence 0.8 is reported at once; under that, each day it holds adds to the suspect total.
 Lane closures of an hour or more are listed every run; timing plan changes and ped set-up issues are
-information too.
+information too, and so is a signal whose detection was replaced (one line for the signal, told once).
 
 Vehicle alerts go in the Detector Health section, ped alerts in the Pedestrian Button Health section.
 Their alerts keep one history under the 'atspm_detector_health' key.
@@ -48,12 +48,23 @@ FINDING_COLUMNS = ['DeviceId', 'DetectorType', 'Detector', 'Start', 'End', 'Labe
 # Statuses of the report's rows. A fault alert says which total went over: bad, or suspect when the weaker
 # findings added up. A lane closure, a timing plan change or a ped set-up issue is information: the detector
 # works, the traffic it sees or the controller's set-up is what changed.
-from .detector_triage import OTHER_PHASES, SERVICE_LOST
+from .detector_triage import FALSE_CALL_LABELS, OTHER_PHASES, SERVICE_LOST
 
 FAULT_STATUSES = ('bad', 'suspect')
-INFO_STATUSES = ('lane_closure', 'timing_plan', 'config_issue')
+# AREA_EVENT: a fault that came over many signals at the same time, told as one line for them all (area_events).
+AREA_EVENT = 'area_event'
+# DETECTION_REPLACED: new detector numbers took over at a signal. A signal's note, not a detector's: atspm-detector gives it no
+# Detector, and its alert has SIGNAL_NOTE_DETECTOR there (no input has that number), which is never printed.
+DETECTION_REPLACED = 'detection_replaced'
+SIGNAL_NOTE_DETECTOR = 0
+INFO_STATUSES = ('lane_closure', 'timing_plan', 'config_issue', AREA_EVENT, DETECTION_REPLACED)
 # Labels that are information, and the alert status each one gets.
-INFO_CONDITIONS = {'lane closure': 'lane_closure', 'timing plan': 'timing_plan', 'never calls a walk': 'config_issue'}
+INFO_CONDITIONS = {
+    'lane closure': 'lane_closure',
+    'timing plan': 'timing_plan',
+    'never calls a walk': 'config_issue',
+    'detection replaced': DETECTION_REPLACED,
+}
 # Findings with no time of their own: their rows (one per day of the window) only say when they were judged.
 WHOLE_WINDOW_LABELS = ('busy at night', 'no daily pattern', 'misses vehicles at night', 'pulse mode')
 # Lane closures shorter than this are not listed.
@@ -84,13 +95,18 @@ SUSPECT_DAY_LIMIT_MINUTES = {VEHICLE: 90.0, PED: 120.0}
 
 # Days of daily minutes kept for the running totals.
 MINUTES_KEEP_DAYS = 90
-MINUTES_COLUMNS = ['DeviceId', 'DetectorType', 'Detector', 'Date', 'BadMinutes', 'SuspectMinutes']
+# FalseCallMinutes: minutes stuck on or counting too high, whatever the confidence (0.5 or more), whole-window findings too: the
+# triage does not take the greens of such a day for the phase's usual ones (detector_triage.false_call_days). Empty in days
+# stored before it was kept.
+MINUTES_COLUMNS = ['DeviceId', 'DetectorType', 'Detector', 'Date', 'BadMinutes', 'SuspectMinutes', 'FalseCallMinutes']
 STATUS_LABELS = {
     'bad': 'Bad',
     'suspect': 'Suspect',
     'lane_closure': 'Lane closure',
     'timing_plan': 'Timing plan',
     'config_issue': 'Set-up issue',
+    AREA_EVENT: 'Area event',
+    DETECTION_REPLACED: 'Detection replaced',
 }
 STATUS_ORDER = {status: order for order, status in enumerate(FAULT_STATUSES + INFO_STATUSES)}
 
@@ -121,7 +137,8 @@ def run_atspm_detector_findings(con, events_table: str, detectors_table: str, st
 
 
 def findings_frame(findings) -> pd.DataFrame:
-    """The findings table with DeviceId as text, Detector as int and times as timestamps."""
+    """The findings table with DeviceId as text, Detector as int and times as timestamps. Rows without a Detector are a signal's
+    notes, not a finding on a detector: left out (see replaced_notes)."""
     if findings is None or len(findings) == 0:
         return pd.DataFrame(columns=FINDING_COLUMNS)
     frame = findings[FINDING_COLUMNS].copy()
@@ -135,6 +152,44 @@ def findings_frame(findings) -> pd.DataFrame:
     frame['Detail'] = frame['Detail'].fillna('').astype(str)
     # Weaker rows are notes the report does not list: borderline findings, config, signal and ped notes.
     return frame[frame['Label'].isin(INFO_CONDITIONS) | (frame['Confidence'] >= MIN_CONFIDENCE)].reset_index(drop=True)
+
+
+def replaced_notes(findings) -> pd.DataFrame:
+    """The signals whose detection was replaced, from the findings table: DeviceId, Start (when the new detector numbers began
+    to count) and End (of the health window), one row per signal."""
+    if findings is None or len(findings) == 0:
+        return pd.DataFrame(columns=['DeviceId', 'Start', 'End'])
+    notes = findings.loc[findings['Label'].map(INFO_CONDITIONS.get) == DETECTION_REPLACED, ['DeviceId', 'Start', 'End']]
+    notes = notes.assign(DeviceId=notes['DeviceId'].astype(str), Start=pd.to_datetime(notes['Start'], errors='coerce'),
+                         End=pd.to_datetime(notes['End'], errors='coerce'))
+    return notes.dropna().sort_values(['DeviceId', 'Start']).drop_duplicates('DeviceId', keep='last').reset_index(drop=True)
+
+
+def _replaced_alerts(notes: pd.DataFrame, report_date) -> pd.DataFrame:
+    """An information alert (ALERT_COLUMNS) per signal of replaced_notes: 'Detection replaced at about 09:34 on Mon 12/28'."""
+    return pd.DataFrame([{
+        'DeviceId': row.DeviceId, 'DetectorType': VEHICLE, 'Detector': SIGNAL_NOTE_DETECTOR, 'Date': report_date,
+        'Issue': DETECTION_REPLACED, 'Status': DETECTION_REPLACED, 'Score': 1.0, 'Label': 'detection replaced',
+        'Reason': f"Detection replaced at about {row.Start:%H:%M} on {row.Start:%a} {row.Start.month}/{row.Start.day}",
+        'Periods': [{'start': f"{row.Start:%Y-%m-%d %H:%M:%S}", 'end': f"{row.End:%Y-%m-%d %H:%M:%S}", 'what': 'detection replaced'}],
+        'Evidence': [],
+    } for row in notes.itertuples()], columns=ALERT_COLUMNS)
+
+
+def replaced_rows(alerts: pd.DataFrame, signals: pd.DataFrame, region: str = None) -> pd.DataFrame:
+    """The alerts of a report's signals whose detection was replaced, with Name, in the signals' order."""
+    if alerts is None or alerts.empty or 'Status' not in alerts or signals is None or signals.empty:
+        return pd.DataFrame(columns=ALERT_COLUMNS + ['Name'])
+    places = signals if region in (None, 'All Regions') else signals[signals['Region'] == region]
+    names = dict(zip(places['DeviceId'].astype(str), places['Name']))
+    rows = alerts[(alerts['Status'] == DETECTION_REPLACED) & alerts['DeviceId'].astype(str).isin(names)]
+    return rows.assign(Name=rows['DeviceId'].astype(str).map(names)).sort_values('Name')
+
+
+def replaced_lines(alerts: pd.DataFrame, signals: pd.DataFrame, region: str = None) -> list:
+    """The report's line per signal: '08043-OR99 at Pioneer St: Detection replaced at about 09:34 on Mon 12/28.'"""
+    rows = replaced_rows(alerts, signals, region)
+    return [f"{name}: {reason}." for name, reason in zip(rows['Name'], rows['Reason'])]
 
 
 def _in_closure(frame: pd.DataFrame) -> pd.Series:
@@ -177,7 +232,7 @@ def _union_minutes(spans) -> float:
 
 def daily_minutes(findings: pd.DataFrame, days, known: pd.DataFrame = None, reported: pd.DataFrame = None,
                   judged: pd.DataFrame = None) -> pd.DataFrame:
-    """Bad and suspect minutes of each detector on each of `days` (MINUTES_COLUMNS).
+    """Bad and suspect minutes, and those of false calls, of each detector on each of `days` (MINUTES_COLUMNS).
 
     Counted: fault findings of at least MIN_CONFIDENCE, outside lane closures and timing plan changes, that have a
     time of their own or are whole-window findings under the bad level (at the bad level they are reported at once).
@@ -197,6 +252,7 @@ def daily_minutes(findings: pd.DataFrame, days, known: pd.DataFrame = None, repo
         return pd.DataFrame(columns=MINUTES_COLUMNS)
 
     faults = p[~p['Label'].isin(INFO_CONDITIONS) & ~_in_closure(p)]
+    false_calls = faults[faults['Label'].isin(FALSE_CALL_LABELS) & (faults['DetectorType'] == VEHICLE)]
     faults = faults[_adds_minutes(faults)]
 
     minutes = {}
@@ -209,9 +265,13 @@ def daily_minutes(findings: pd.DataFrame, days, known: pd.DataFrame = None, repo
                 if not rows.empty:
                     spans = [(max(a, day), min(z, day_end)) for a, z in zip(rows['Start'], rows['End'])]
                     minutes[(device, kind, detector, day, column)] = _union_minutes(spans)
+        on_day = false_calls[(false_calls['Start'] < day_end) & (false_calls['End'] > day)]
+        for (device, kind, detector), group in on_day.groupby(keys):
+            minutes[(device, kind, detector, day, 'FalseCallMinutes')] = _union_minutes(
+                [(max(a, day), min(z, day_end)) for a, z in zip(group['Start'], group['End'])])
 
     frame = grid.merge(pd.DataFrame({'Date': days}), how='cross')
-    for column in ('BadMinutes', 'SuspectMinutes'):
+    for column in ('BadMinutes', 'SuspectMinutes', 'FalseCallMinutes'):
         frame[column] = [minutes.get((d, k, n, day, column), 0.0) for d, k, n, day in
                          zip(frame['DeviceId'], frame['DetectorType'], frame['Detector'], frame['Date'])]
     if reported is not None:
@@ -235,6 +295,8 @@ def _minutes_frame(history: pd.DataFrame) -> pd.DataFrame:
         old['DetectorType'] = VEHICLE
     if 'SuspectMinutes' not in old:
         old['SuspectMinutes'] = 0.0
+    if 'FalseCallMinutes' not in old:
+        old['FalseCallMinutes'] = float('nan')
     old = old[MINUTES_COLUMNS]
     old['DeviceId'] = old['DeviceId'].astype(str)
     old['Date'] = pd.to_datetime(old['Date']).dt.normalize()
@@ -256,7 +318,7 @@ def update_minutes_history(history: pd.DataFrame, minutes: pd.DataFrame,
             old = old[~old['_new'].fillna(False).astype(bool)].drop(columns='_new')
         frames.append(old)
     if minutes is not None and not minutes.empty:
-        frames.append(minutes[MINUTES_COLUMNS])
+        frames.append(_minutes_frame(minutes))
     frames = [frame for frame in frames if not frame.empty]
     if not frames:
         return pd.DataFrame(columns=MINUTES_COLUMNS)
@@ -265,7 +327,8 @@ def update_minutes_history(history: pd.DataFrame, minutes: pd.DataFrame,
     cutoff = merged['Date'].max() - pd.Timedelta(days=keep_days - 1)
     merged = merged[merged['Date'] >= cutoff]
     keys = ['DeviceId', 'DetectorType', 'Detector']
-    busy = (merged['BadMinutes'].astype(float) + merged['SuspectMinutes'].astype(float)).groupby(
+    busy = (merged['BadMinutes'].astype(float) + merged['SuspectMinutes'].astype(float)
+            + pd.to_numeric(merged['FalseCallMinutes'], errors='coerce').fillna(0.0)).groupby(
         [merged[key] for key in keys]).transform('sum') > 0
     return merged[busy].sort_values(keys + ['Date']).reset_index(drop=True)
 
@@ -424,11 +487,11 @@ def build_atspm_detector_health_alerts(findings: pd.DataFrame, report_date=None,
     Fault alerts (Issue 'fault'): a detector or ped button with a fault finding in this window whose bad or suspect
     running total is over its threshold on the report day, or that has a whole-window finding of Confidence 0.8 or
     more. Information alerts: each detector with a lane closure of MIN_CLOSURE_MINUTES or more or a timing plan
-    change, each ped button with a set-up issue. The `days` days ending on the report day feed the minutes. Date is
+    change, each ped button with a set-up issue, each signal whose detection was replaced. The `days` days ending on the report day feed the minutes. Date is
     the report day (without one, the latest finding's day, else yesterday). `reported`: see daily_minutes. `info`:
     the detector table (see detector_info), for the phase and function in the alert text. `judged`: see daily_minutes.
     """
-    p = findings_frame(findings)
+    p, notes = findings_frame(findings), replaced_notes(findings)
     if report_date is None:
         report_date = p['End'].max() if p['End'].notna().any() else pd.Timestamp.today() - pd.Timedelta(days=1)
     report_date = pd.Timestamp(report_date).normalize()
@@ -437,8 +500,9 @@ def build_atspm_detector_health_alerts(findings: pd.DataFrame, report_date=None,
     stored = _minutes_frame(minutes_history) if minutes_history is not None and not minutes_history.empty else None
     history = update_minutes_history(minutes_history, daily_minutes(p, window_days, known=stored, reported=reported,
                                                                        judged=judged))
+    replaced = _replaced_alerts(notes, report_date)
     if p.empty:
-        return pd.DataFrame(columns=ALERT_COLUMNS), history
+        return replaced, history
 
     totals = running_totals(history, report_date)
     over = totals[totals['Status'].notna()]
@@ -468,7 +532,7 @@ def build_atspm_detector_health_alerts(findings: pd.DataFrame, report_date=None,
         status = INFO_CONDITIONS[label]
         rows.append(((device, kind, detector), status, status, group))
     if not rows:
-        return pd.DataFrame(columns=ALERT_COLUMNS), history
+        return replaced, history
 
     for_signal = signal_info(info)
 
@@ -491,7 +555,7 @@ def build_atspm_detector_health_alerts(findings: pd.DataFrame, report_date=None,
         'Periods': [_period_dicts(group) for _, _, _, group in rows],
         'Evidence': [_evidence_dicts(group) for _, _, _, group in rows],
     })
-    return alerts[ALERT_COLUMNS].reset_index(drop=True), history
+    return pd.concat([frame for frame in (alerts[ALERT_COLUMNS], replaced) if not frame.empty], ignore_index=True), history
 
 
 def detector_info(detectors: pd.DataFrame = None) -> pd.DataFrame:
@@ -719,7 +783,8 @@ def signal_wide_rows(rows: pd.DataFrame) -> pd.Series:
     """The table's rows (already in its order) that remain once detectors that tell one thing read as one row, each with the
     numbers of the detectors it stands for besides its own. Those are a signal's detectors (or its buttons) the triage judged
     as one group, with the same tier, and its detectors judged signal-wide: a row each would only repeat the same effect.
-    A detector that lost its own phase's service keeps its row."""
+    So are the detectors of a signal's event (SignalEvent, see area_events.mark_signal_events). A detector that lost its own
+    phase's service keeps its row."""
     joined = pd.Series([[] for _ in range(len(rows))], index=rows.index, dtype=object)
     if 'Tier' not in rows:
         return joined
@@ -732,6 +797,9 @@ def signal_wide_rows(rows: pd.DataFrame) -> pd.Series:
         grouped = pd.to_numeric(rows['Group'], errors='coerce').notna() & rows['Tier'].notna() & rows['Tier'].ne(SERVICE_LOST)
         for index in rows.index[grouped]:
             keys.at[index] = (rows.at[index, 'DeviceId'], rows.at[index, 'DetectorType'], rows.at[index, 'Tier'], float(rows.at[index, 'Group']))
+    if 'SignalEvent' in rows:
+        for index in rows.index[rows['SignalEvent'].notna() & rows['Status'].isin(FAULT_STATUSES)]:
+            keys.at[index] = (rows.at[index, 'DeviceId'], 'signal event', rows.at[index, 'SignalEvent'])
     folded = {}
     for index, key in keys.dropna().items():
         folded.setdefault(key, []).append(index)
@@ -772,6 +840,10 @@ def listed_alerts(alerts: pd.DataFrame, signals: pd.DataFrame, max_rows: int, hi
                              ((VEHICLE,), ('timing_plan',), 'timing_plan', everything, 0),
                              ((PED,), ('config_issue',), 'ped_setup', everything, 0)]
     keep = set(ranked.index[ranked['DeviceId'].isin(set().union(*hidden.values()))]) if hidden else set()
+    # Never cut from the history: an area event's line stands for all its detectors, and a lane closure is what keeps its
+    # detectors from being carried as dead ones later (dead_detectors). Neither is held back as a repeat. A replaced detection
+    # has its line whatever the row limits are, once.
+    keep.update(ranked.index[ranked['Status'].isin((AREA_EVENT, 'lane_closure', DETECTION_REPLACED))])
 
     def listed(rows, report, limit, signal_limit):
         shown = rows[~rows['DeviceId'].isin(hidden.get(report, ()))]

@@ -50,13 +50,15 @@ DEFAULT_OVERLAP_MISSING_RED_TOLERANCE_SECONDS = 0.2
 DEFAULT_OVERLAP_RED_COVERAGE_MIN = 0.95
 INVALID_NEIGHBOR_MIN_DURATION_SECONDS = 6.0
 MIDNIGHT_EXCLUSION_SECONDS = 60
-# MUTCD (2009, 4D.26, Guidance): a yellow change interval should last 3 to 6 s, and a red clearance interval should not
-# exceed 6 s except to clear a one-lane, two-way facility or an exceptionally wide intersection. With
+# MUTCD (11th Edition, 4F.17, Guidance): a yellow change interval should last 3 to 6 s, and a red clearance interval should
+# not exceed 6 s except to clear a one-lane, two-way facility or an exceptionally wide intersection. With
 # clearance_max_enabled, a phase yellow or red whose usual duration (its median, the programmed value) is over these is
 # told. Single intervals are not judged against them: red may vary (red extension), and a long single yellow is
 # already told against its median.
 DEFAULT_YELLOW_MAX_SECONDS = 6.0
 DEFAULT_RED_MAX_SECONDS = 6.0
+# ... judged on at least this many of the movement's intervals in the day (a few long ones are no timing).
+CLEARANCE_MAX_MIN_SAMPLES = 10
 # The column a clearance_max_enabled run adds: the maximum the usual duration is over, NaN when it is not.
 MAX_SECONDS_COLUMN = "MaxSeconds"
 # datetime64 units, coarsest to finest.
@@ -358,7 +360,8 @@ def process_clearance_intervals(
         short_count = int(short_mask.sum())
         long_count = int(long_mask.sum())
         limit = max_seconds.get(str(event_class))
-        over_max = limit is not None and median_duration > limit + tolerance + FLOAT_EPSILON
+        over_max = (limit is not None and len(group) >= CLEARANCE_MAX_MIN_SAMPLES
+                    and median_duration > limit + tolerance + FLOAT_EPSILON)
         if short_count == 0 and long_count == 0 and not over_max:
             continue
 

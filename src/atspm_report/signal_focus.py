@@ -29,7 +29,7 @@ Two problems belong together for the score when they share a phase: a stuck dete
 detector and skips on its phase, a detector measured to slow a phase that also alerts, a ped button and max outs or skips on its
 phase, a flash alarm and a conflict. The table does not say one caused the other.
 
-Lane closures, timing plan changes and ped set-up issues are information: they count for nothing but are listed, since the
+Lane closures, timing plan changes, ped set-up issues and a replaced detection are information: they count for nothing but are listed, since the
 signal leaves their tables too.
 """
 
@@ -42,12 +42,12 @@ import pandas as pd
 from .alarm_processing import FLASH_EVENT_CLASSES, FLASH_INPUT_WORDS, URGENT_FLASH_CLASSES
 from .controller_event_checks import CATEGORY as CONTROLLER_EVENTS_CATEGORY
 from .coordination_holding import CATEGORY as HOLDING_CATEGORY, URGENT, REVIEW
-from .atspm_detector_health import ALERT_TYPE, FAULT_STATUSES, PED, VEHICLE, common_failure_words, lasts_to_end
+from .atspm_detector_health import ALERT_TYPE, AREA_EVENT, DETECTION_REPLACED, FAULT_STATUSES, PED, VEHICLE, common_failure_words, lasts_to_end
 from .detector_triage import FAULT_KINDS, KIND_WORDS, OTHER_PHASES, PED_KINDS, SERVICE_LOST
 from .focus_overview import phase_words, went_words
 from .health_story import HEADINGS, SILENT_LABELS, _kinds, _when
 from . import measure_section
-from .preempt_cascade import DIRECTION_BUS_INTERRUPTED, DIRECTION_FALSE_CALLS, SECTION_RAIL, SECTION_TSP
+from .preempt_cascade import DIRECTION_BUS_INTERRUPTED, DIRECTION_FALSE_CALLS, SECTION_RAIL, SECTION_TSP, direction_label
 from .table_generation import ONGOING_SINCE_COLUMN, _format_conflict_pair, _format_clearance_movement
 
 SECTION_TITLE = 'Signal Focus'
@@ -57,7 +57,7 @@ DETECTORS, PED_CATEGORY, SKIPS, MAX_OUTS, CONFLICTS, CLEARANCE, PREEMPT, ALARMS,
     'Detectors', 'Ped', 'Phase skips', 'Max outs', 'Conflicts', 'Clearance', 'Preempt', 'Alarms', 'Missing data')
 # Coordination holding (coordination_holding_enabled).
 COORDINATION = HOLDING_CATEGORY
-# Checks on controller events (controller_event_checks): manual control, stop time, power failures, preempt max presence, TSP.
+# Checks on controller events (controller_event_checks): manual control, stop time, power failures, TSP.
 CONTROLLER_EVENTS = CONTROLLER_EVENTS_CATEGORY
 # The checks on atspm's per-phase measures (measure_section), all of them one area. A signal with nothing else never
 # comes here for them (one area never qualifies), but they count beside its other problems and belong with a detector or
@@ -66,6 +66,9 @@ MEASURES = 'Performance measures'
 HARM_ROW, OTHER_DETECTORS_ROW, INFORMATION_ROW = 'Detector problems with worse operations during the fault', 'Other detector problems', 'For information'
 # A detector fault that left its phase's green unserved: the first row, in red (user, 2026-11-23). Ped walks lost are not this.
 SERVICE_ROW = 'PHASE STOPPED SERVING'
+# The same row when every such phase still got some greens (user, 2026-12-23).
+SERVED_LESS_ROW = 'PHASE SERVED LESS'
+ZERO_GREENS = re.compile(r'\b0 greens\b')
 HARM_TIERS = (SERVICE_LOST, OTHER_PHASES)
 
 # Severity of an area, and the variants within one.
@@ -98,7 +101,7 @@ PHASE_CATEGORIES = frozenset({MAX_OUTS, SKIPS, MEASURES})
 # What an area's score is worth by how many days before the most recent day of data its latest new problem was; older still counts the last.
 RECENCY_WEIGHTS = (1.0, 0.5, 0.25)
 # The table's rows, and so the charts' order, with Missing data always last.
-ROW_ORDER = [SERVICE_ROW, HARM_ROW, MAX_OUTS, SKIPS, MEASURES, CONFLICTS, CLEARANCE, PREEMPT, ALARMS, COORDINATION, CONTROLLER_EVENTS, PED_CATEGORY, OTHER_DETECTORS_ROW, INFORMATION_ROW, MISSING]
+ROW_ORDER = [SERVICE_ROW, SERVED_LESS_ROW, HARM_ROW, MAX_OUTS, SKIPS, MEASURES, CONFLICTS, CLEARANCE, PREEMPT, ALARMS, COORDINATION, CONTROLLER_EVENTS, PED_CATEGORY, OTHER_DETECTORS_ROW, INFORMATION_ROW, MISSING]
 PREEMPT_CHANGES = ('Increase', 'Decrease')
 FLASH_ALARMS = ('MMU Flash', 'Flash - MMU', 'Flash - Fault Monitor')
 LABEL_WORDS = {'stuck on (together)': 'stuck on', 'count zone held ON': 'stuck on', 'counts dropped': 'counts fall',
@@ -403,7 +406,12 @@ def _detector_problems(faults, info=None, counts=None, runs=None, told: set = No
                           for words, rows in block.groupby('_word', sort=False)]
             impact = _impact_lines(block.iloc[0], block['Detector'].nunique(), phases, all_phases)
             # A phase that stopped being served is said first, then the detectors that did it.
-            harm += impact + told_lines if (block['Tier'] == SERVICE_LOST).any() else told_lines + impact
+            if (block['Tier'] == SERVICE_LOST).any():
+                # Which heading they come under: stopped only for a phase with no green at all, not for one beside it.
+                stopped = any(ZERO_GREENS.search(line['text']) for line in impact)
+                harm += [{**line, 'stopped': stopped} for line in impact + told_lines]
+            else:
+                harm += told_lines + impact
             if event[0] == 'group':
                 told.add((device, event[1]))
         for words, rows in ([] if together else others.assign(
@@ -512,6 +520,8 @@ def _conflict_problems(frames: list) -> list:
     """frames: (conflicts) and (dual indications) rows with ConflictStart and DurationSeconds."""
     named = []
     for frame in frames:
+        if 'Note' in frame:     # a known data logging error (note_logging_errors) is no problem of the signal
+            frame = frame[frame['Note'].fillna('') == '']
         if frame.empty:
             continue
         if 'Movement1Number' in frame:
@@ -592,7 +602,7 @@ def _preempt_line(row) -> str:
         if row['Direction'] == DIRECTION_FALSE_CALLS:
             note = note.split('. ')[0]
     kind = 'Rail preempt' if section == SECTION_RAIL else 'Emergency vehicle preempt'
-    return f"{kind} {number} {str(row['Direction']).lower()}" + (f": {note}" if note else '')
+    return f"{kind} {number} {direction_label(row['Direction']).lower()}" + (f": {note}" if note else '')
 
 
 def _preempt_problems(frame) -> list:
@@ -714,10 +724,11 @@ def _measure_problems(frames: dict) -> list:
 
 
 def _information(health) -> dict:
-    """{device: lines} of its lane closures, timing plan changes and ped set-up issues."""
+    """{device: lines} of its lane closures, timing plan changes and ped set-up issues, and once, a replaced detection."""
     if health.empty or 'Status' not in health:
         return {}
-    words = {'lane_closure': 'Det {} lane closed', 'timing_plan': 'Det {} quiet under a timing plan', 'config_issue': 'Button {} has no walk assigned'}
+    words = {'lane_closure': 'Det {} lane closed', 'timing_plan': 'Det {} quiet under a timing plan', 'config_issue': 'Button {} has no walk assigned',
+             AREA_EVENT: 'Det {} at fault in the same hours as other signals in the area'}
     rows = health[health['Status'].isin(words)]
     lines = {}
     for device, group in rows.groupby('DeviceId', sort=False):
@@ -734,6 +745,9 @@ def _information(health) -> dict:
                 what = (f" {span.group(0)}" if span else '') + (f", traffic moved to {went_words(first)}" if 'moved to' in first else '')
                 closed.setdefault(what, []).append(row['Detector'])
             lines[device] += [f"Det {_numbers(dets)} lane closed{what}" for what, dets in closed.items()]
+    replaced = health[(health['Status'] == DETECTION_REPLACED) & ~health['_held'].astype(bool)]
+    for device, reason in zip(replaced['DeviceId'], replaced['Reason']):
+        lines.setdefault(device, []).insert(0, reason)
     return lines
 
 
@@ -896,7 +910,11 @@ def _signal_rows(problems: pd.DataFrame, information: list = None) -> tuple:
         for chart, phases in problem['Phases'].items():
             charts.setdefault(chart, set()).update(phases)
         if problem['Harm']:
-            rows.setdefault(SERVICE_ROW if problem.get('ServiceLost') else HARM_ROW, []).extend(problem['Harm'])
+            stopped = any(line.get('stopped', ZERO_GREENS.search(line['text'])) for line in problem['Harm'])
+            row = HARM_ROW if not problem.get('ServiceLost') else SERVICE_ROW if stopped else SERVED_LESS_ROW
+            for line in problem['Harm']:
+                less = row == SERVICE_ROW and line.get('stopped') is False
+                rows.setdefault(SERVED_LESS_ROW if less else row, []).append(line)
         if problem['Lines']:
             row = OTHER_DETECTORS_ROW if problem['Category'] == DETECTORS else problem['Category']
             rows.setdefault(row, []).extend(problem['Lines'])

@@ -49,9 +49,10 @@ DETECTORS = pd.DataFrame({'DeviceId': DEVICE, 'Detector': [10 + p for p in PHASE
                           'Function': 'Count', 'Lanes': 1.0})
 
 
-def run(rule=light, faults=None, **kw):
-    return ti.build_insight_alerts(report_day=REPORT_DAY, signals=SIGNALS, detectors=DETECTORS, faults=faults,
-                                   **tables(rule, **kw))
+def run(rule=light, faults=None, night=False, capacity_cycle=False, **kw):
+    checks = ti.GREEN_USE_CHECKS + ((ti.NIGHT_MAXOUT,) if night else ())
+    return ti.build_insight_alerts(report_day=REPORT_DAY, signals=SIGNALS, detectors=DETECTORS, faults=faults, checks=checks,
+                                   capacity_cycle=capacity_cycle, **tables(rule, **kw))
 
 
 def found(alerts, check):
@@ -238,6 +239,21 @@ def test_suppression_files_only_listed_rows_and_never_shows_repeats_as_ongoing()
     assert first['reports']
 
 
+def test_max_capacity_tells_a_short_cycle_only_with_its_switch():
+    """A coordinated signal at capacity on a cycle under 140 s is told its cycle; at 140 s or running free it is not."""
+    def all_short(cl):
+        def rule(day, phase, hour):
+            b = light(day, phase, hour)
+            b.update(gap=2, mx=4, sf=2, gor=0.9, cl=cl)
+            return b
+        return rule
+    detail = lambda alerts: alerts.loc[alerts['Check'] == ti.CAPACITY, 'Detail'].iloc[0]
+    assert detail(run(all_short(100))).endswith('weekdays.')
+    assert detail(run(all_short(100), capacity_cycle=True)).endswith('Its cycle then is 100 s, under 140 s.')
+    assert detail(run(all_short(140), capacity_cycle=True)).endswith('weekdays.')
+    assert detail(run(all_short(0), capacity_cycle=True)).endswith('weekdays.')
+
+
 def test_table_and_charts():
     alerts = pd.concat([run(recall_4), run(blocked_4)], ignore_index=True)
     rows, total = ti.prepare_insight_table(alerts, SIGNALS, 'Region 1', 5, ti.MAX_RECALL)
@@ -245,69 +261,6 @@ def test_table_and_charts():
     figures = ti.create_insight_plots(alerts, SIGNALS, 5)
     checks = {check for _, scope, check in figures if scope == 'All Regions'}
     assert {ti.MAX_RECALL, ti.BOTTLENECK} <= checks
-
-
-# ---- Cycle Longer than Demand -------------------------------------------------------------------------------------------
-
-def long_cycle(day, phase, hour):
-    """A 120 s coordinated cycle: 2 and 6 held to their force-off, the side phases 4 and 8 gapping out every cycle."""
-    b = light(day, phase, hour)
-    b['cl'] = 120
-    if phase in (2, 6):
-        b.update(gap=0, fo=6)
-    return b
-
-
-def waits(wait=50.0, phases=PHASES, days=DAYS, skips=0):
-    rows = [(day + pd.Timedelta(hours=h, minutes=15 * q), DEVICE, p, wait if p not in (2, 6) else 5.0, wait, skips)
-            for day in days for h in range(24) for q in range(4) for p in phases]
-    return pd.DataFrame(rows, columns=['TimeStamp', 'DeviceId', 'Phase', 'AvgPhaseWait', 'MaxPhaseWait', 'TotalSkips'])
-
-
-def run_long(rule=long_cycle, wait=50.0, faults=None, skips=0):
-    return ti.build_insight_alerts(report_day=REPORT_DAY, signals=SIGNALS, faults=faults, phase_wait=waits(wait, skips=skips),
-                                   checks=(ti.LONG_CYCLE,), **tables(rule))
-
-
-def test_long_cycle_is_one_row_per_signal():
-    alerts = run_long()
-    assert list(alerts['Check']) == [ti.LONG_CYCLE] and int(alerts['Phase'].iloc[0]) == 0
-    detail = alerts['Detail'].iloc[0]
-    assert detail.startswith('120 s cycle; side phases 4 and 8 gap out on 100 % of greens yet wait 50 s')
-    assert '12.0 hours a day on 6 of 6 weekdays' in detail
-    rows, _ = ti.prepare_insight_table(alerts, SIGNALS, 'Region 1', 5, ti.LONG_CYCLE)
-    assert list(rows.columns) == ['Signal', 'Details']
-    data = json.loads(alerts['ChartData'].iloc[0])
-    assert data['cycle'][0] == 120 and data['phases']['4']['wait'][0] == 50
-
-
-def test_long_cycle_only_when_asked():
-    assert ti.build_insight_alerts(report_day=REPORT_DAY, signals=SIGNALS, phase_wait=waits(),
-                                   **{k: v for k, v in tables(long_cycle).items() if k != 'actuations'}).empty
-
-
-@pytest.mark.parametrize('change', ['short cycle', 'short wait', 'forced off', 'main street queues', 'free', 'skips'])
-def test_long_cycle_needs_every_condition(change):
-    def rule(day, phase, hour):
-        b = long_cycle(day, phase, hour)
-        if change == 'short cycle':
-            b['cl'] = 80
-        elif change == 'forced off' and phase == 4:
-            b.update(gap=4, fo=2)          # uses its split on a third of its greens
-        elif change == 'main street queues' and phase == 2:
-            b['sf'] = 1
-        elif change == 'free':
-            b['cl'] = 0
-        return b
-    alerts = run_long(rule, wait=40.0 if change == 'short wait' else 50.0, skips=1 if change == 'skips' else 0)
-    assert alerts.empty
-
-
-def test_long_cycle_hours_with_a_faulted_phase_are_left_out():
-    faults = pd.DataFrame({'DeviceId': [DEVICE], 'Phase': [8], 'Zone': ['stop bar'],
-                           's': [DAYS[-1]], 'e': [DAYS[0] + pd.Timedelta(days=1)]})
-    faults = faults.astype({'s': 'datetime64[us]', 'e': 'datetime64[us]'})
-    assert run_long(faults=faults).empty
 
 
 # ---- Poor Progression -----------------------------------------------------------------------------------------------------
@@ -365,24 +318,26 @@ def test_poor_progression_hours_with_an_advance_fault_are_left_out():
 
 
 def test_new_checks_charts():
-    alerts = pd.concat([run_long(), run_progression()], ignore_index=True)
-    figures = ti.create_insight_plots(alerts, SIGNALS, 5)
-    assert {check for _, scope, check in figures if scope == 'All Regions'} == {ti.LONG_CYCLE, ti.PROGRESSION}
+    figures = ti.create_insight_plots(run_progression(), SIGNALS, 5)
+    assert {check for _, scope, check in figures if scope == 'All Regions'} == {ti.PROGRESSION}
 
 
 def test_enabled_checks():
     assert ti.enabled_checks({}) == ()
     assert ti.enabled_checks({ti.CONFIG_SWITCH: True}) == ti.GREEN_USE_CHECKS
     assert ti.enabled_checks({'poor_progression_check_enabled': True}) == (ti.PROGRESSION,)
-    assert ti.enabled_checks({ti.CONFIG_SWITCH: True, 'long_cycle_check_enabled': True}) == (
-        ti.PREMATURE, ti.MAXOUT_LOW, ti.MAX_RECALL, ti.NEEDS_GREEN, ti.LONG_CYCLE, ti.BOTTLENECK, ti.CAPACITY)
+    assert ti.enabled_checks({ti.CYCLE_CONFIG: True}) == (ti.CYCLE_LONG,)
+    assert ti.enabled_checks({ti.CONFIG_SWITCH: True, ti.NIGHT_CONFIG: True, ti.CYCLE_CONFIG: True}) == (
+        ti.PREMATURE, ti.MAXOUT_LOW, ti.MAX_RECALL, ti.NIGHT_MAXOUT, ti.NEEDS_GREEN, ti.BOTTLENECK, ti.CAPACITY, ti.CYCLE_LONG)
 
 
-def test_switches_are_off_by_default_and_run_on_their_own():
+def test_switches_default_and_run_on_their_own():
     from atspm_report import ReportGenerator
     from atspm_report.generator import TODAY_SO_FAR_OFF
     defaults = ReportGenerator({}).config
-    assert not any(defaults[switch] for switch in ti.CHECK_SWITCHES.values())
+    # Cycle Longer than Demand on (user, 2026-12-09), the others off until reviewed
+    assert {switch: defaults[switch] for switch in ti.CHECK_SWITCHES.values()} == {
+        ti.NIGHT_CONFIG: False, ti.CYCLE_CONFIG: True, 'poor_progression_check_enabled': False}
     assert all(TODAY_SO_FAR_OFF[switch] is False for switch in ti.CHECK_SWITCHES.values())
 
     inputs = platoon()
@@ -398,15 +353,105 @@ def test_switches_are_off_by_default_and_run_on_their_own():
     assert found(on['alerts'][ti.ALERT_TYPE], ti.PROGRESSION) == [2]
 
 
-def test_long_cycle_in_a_full_report_with_the_other_tables():
-    from atspm_report import ReportGenerator
-    inputs = tables(long_cycle)
-    inputs.pop('actuations')
-    inputs['phase_wait'] = waits()
-    stamps = inputs['split_failures']['TimeStamp'].drop_duplicates()
-    inputs['has_data'] = pd.DataFrame({'TimeStamp': stamps, 'DeviceId': DEVICE})
-    config = {'verbosity': 0, 'signal_focus_signals': 0, ti.CONFIG_SWITCH: True, 'long_cycle_check_enabled': True}
-    result = ReportGenerator(config).generate(signals=SIGNALS, report_date=REPORT_DAY, **inputs)
-    alerts = result['alerts'][ti.ALERT_TYPE]
-    assert list(alerts.loc[alerts['Check'] == ti.LONG_CYCLE, 'Phase']) == [0]
-    assert result['reports']
+def test_connection_mode_reads_green_time():
+    """Connection mode reads split_failures with Green_Time, so Timing Insights runs on atspm's tables (it once raised
+    'a table lacks columns ['Green_Time']' and stopped the whole report)."""
+    import duckdb
+    from atspm_report import connection
+
+    def long_4(day, phase, hour):
+        b = light(day, phase, hour)
+        if phase == 4:
+            b.update(gap=2, mx=4)
+        return b
+    frames = tables(long_4)
+    coord = frames['coordination_agg'].assign(Pattern=1, ActualCycleLength=0.0, ActualOffset=0.0)
+    con = duckdb.connect()
+    for name, frame in (('split_failures', frames['split_failures']), ('terminations', frames['terminations']),
+                        ('coordination_agg', coord), ('has_data', frames['terminations'][['TimeStamp', 'DeviceId']]),
+                        ('ped', frames['pedestrian'].assign(PedActuation=0))):
+        con.register('f', frame)
+        con.execute(f'CREATE TABLE "{name}" AS SELECT * FROM f')
+        con.unregister('f')
+    inputs = connection.load_inputs(con, REPORT_DAY, signals=SIGNALS,
+                                    config={'historical_window_days': 21, ti.CONFIG_SWITCH: True})
+    alerts = ti.build_insight_alerts(inputs['split_failures'], inputs['terminations'], REPORT_DAY, signals=SIGNALS,
+                                     pedestrian=inputs['pedestrian'], coordination_agg=inputs['coordination_agg'])
+    assert found(alerts, ti.MAXOUT_LOW) == [4]
+
+
+def night_4(day, phase, hour, phases=(4,), veh=0, ped=0):
+    """Phases at night (1:00-5:00): running to max on every green (24 an hour) with `veh` vehicles counted a bin."""
+    b = light(day, phase, hour)
+    if phase in phases and ti.NIGHT_FROM <= hour < ti.NIGHT_TO:
+        b.update(gap=0, mx=6, veh=veh, ped=ped)
+    return b
+
+
+def test_maxing_out_at_night_needs_its_switch():
+    assert found(run(night_4), ti.NIGHT_MAXOUT) == []
+    alerts = run(night_4, night=True)
+    assert found(alerts, ti.NIGHT_MAXOUT) == [4]
+    detail = alerts.loc[alerts['Check'] == ti.NIGHT_MAXOUT, 'Detail'].iloc[0]
+    assert detail == 'Maxed out on 100 % of greens 1:00-5:00 on 6 of 6 nights with 0.0 vehicles counted per green.'
+
+
+def test_night_traffic_ped_recall_or_a_fault_is_not_maxing_out_at_night():
+    assert found(run(lambda d, p, h: night_4(d, p, h, veh=12), night=True), ti.NIGHT_MAXOUT) == []      # 2 per green
+    assert found(run(lambda d, p, h: night_4(d, p, h, ped=6), night=True), ti.NIGHT_MAXOUT) == []       # ped recall
+    faults = pd.DataFrame({'DeviceId': [DEVICE] * 4, 'Phase': [4] * 4, 'Zone': ['advance'] * 4,
+                           's': [d + pd.Timedelta(hours=2) for d in DAYS[:4]], 'e': [d + pd.Timedelta(hours=3) for d in DAYS[:4]]})
+    faults = faults.astype({'s': 'datetime64[us]', 'e': 'datetime64[us]'})
+    assert found(run(night_4, faults=faults, night=True), ti.NIGHT_MAXOUT) == []     # 2 nights left, 3 needed
+
+
+def test_a_night_whose_detectors_counted_nothing_all_day_is_the_detectors():
+    # phase 4's detector counts no vehicle all day on 4 of the 6 days (dead): those nights are a failed detector's, so
+    # 2 nights with working detection are left, 3 needed; on 3 dead days 3 are left and it is told on those 3
+    def dead_on(n):
+        def rule(day, phase, hour):
+            b = night_4(day, phase, hour)
+            if phase == 4 and day in DAYS[:n]:
+                b['veh'] = 0
+            return b
+        return rule
+    assert found(run(dead_on(4), night=True), ti.NIGHT_MAXOUT) == []
+    alerts = run(dead_on(3), night=True)
+    assert found(alerts, ti.NIGHT_MAXOUT) == [4]
+    assert alerts.loc[alerts['Check'] == ti.NIGHT_MAXOUT, 'DaysSeen'].iloc[0] == 3
+
+
+def test_maxing_out_at_night_is_one_row_per_signal_and_draws():
+    alerts = run(lambda d, p, h: night_4(d, p, h, phases=(4, 8)), night=True)
+    rows = alerts[alerts['Check'] == ti.NIGHT_MAXOUT]
+    assert len(rows) == 1 and rows['Detail'].iloc[0].startswith('Phases 4 and 8 maxed out on 100 % of greens')
+    figures = ti.create_insight_plots(rows, SIGNALS, 5)
+    assert [check for _, scope, check in figures if scope == 'All Regions'] == [ti.NIGHT_MAXOUT]
+    table, total = ti.prepare_insight_table(rows, SIGNALS, 'Region 1', 5, ti.NIGHT_MAXOUT)
+    assert total == 1 and list(table.columns) == ['Signal', 'Phase', 'Details']
+
+
+def test_a_day_without_data_is_replaced_by_the_weekday_before_it():
+    # No data on 11-17 and 11-18 and only 7:00 to 9:00 on 11-19: six weekdays with data run back to 11-09.
+    days = ti.judged_days(REPORT_DAY, 10)
+    gone = {pd.Timestamp('2026-11-17'), pd.Timestamp('2026-11-18')}
+    data = tables(recall_4, days=[d for d in days if d not in gone])
+    data = {name: t[(t['TimeStamp'].dt.normalize() != pd.Timestamp('2026-11-19')) | (t['TimeStamp'].dt.hour < 9)] for name, t in data.items()}
+
+    def judge(**kw):
+        return ti.build_insight_alerts(report_day=REPORT_DAY, signals=SIGNALS, detectors=DETECTORS, **data, **kw)
+    row = judge().iloc[0]
+    assert row['Check'] == ti.MAX_RECALL and row['DaysJudged'] == 6 and row['Detail'].endswith('12.0 hours a day on 6 of 6 weekdays.')
+    assert json.loads(row['ChartData'])['days'] == ['2026-11-09', '2026-11-10', '2026-11-12', '2026-11-13', '2026-11-16', '2026-11-20']
+    assert ti.judged_label(row, json.loads(row['ChartData'])).startswith('Weekdays Mon 11/9')
+    old = judge(days_with_data=False).iloc[0]
+    assert old['DaysJudged'] == 6 and 'on 4 of 6 weekdays' in old['Detail']
+
+
+def test_the_number_of_days_judged_is_told_and_old_data_is_not():
+    few = tables(recall_4, days=DAYS[:4])
+    row = ti.build_insight_alerts(report_day=REPORT_DAY, signals=SIGNALS, detectors=DETECTORS, **few).iloc[0]
+    assert row['DaysJudged'] == 4 and row['Detail'].endswith('on 4 of 4 weekdays.')
+    # nothing from the signal on the last three weekdays: what it did before is not news
+    silent = tables(recall_4, days=ti.judged_days(REPORT_DAY, 10)[3:])
+    assert ti.build_insight_alerts(report_day=REPORT_DAY, signals=SIGNALS, detectors=DETECTORS, **silent).empty

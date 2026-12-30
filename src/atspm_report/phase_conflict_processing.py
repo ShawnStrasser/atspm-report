@@ -104,6 +104,57 @@ WHERE candidate.IsValid IS TRUE
 """.format(indication_classes=', '.join(f"'{name}'" for name in INDICATION_CLASSES),
            validity_classes=', '.join(f"'{name}'" for name in VALIDITY_CLASSES))
 
+# For the overlap dual indication check only: a phase green that began during its own overlap's yellow, with that yellow,
+# where the one invalid interval touching either is the overlap red that followed the yellow. A controller that clears an
+# overlap into its phase's green never logs the end of that red (13021, 2026-12-14 16:33:33), so the invalid red is the
+# fault itself and not a gap in the record. Any other invalid interval there still drops both.
+UNENDED_RED_SQL = """
+CREATE TABLE unended_red_indications AS
+WITH invalid AS MATERIALIZED (
+    SELECT CAST(DeviceId AS VARCHAR) AS DeviceId, EventClass, EventValue, StartTime, EndTime
+    FROM timeline_input
+    WHERE IsValid IS FALSE AND EventClass IN ({validity_classes})
+    UNION ALL
+    SELECT CAST(DeviceId AS VARCHAR), 'open', NULL, StartTime, EndTime FROM open_input
+),
+-- The valid greens and overlap yellows of the overlaps that have such a red: a few thousand rows of the day's millions.
+near AS MATERIALIZED (
+    SELECT * FROM timeline_input
+    WHERE IsValid IS TRUE AND EventClass IN ('Green', 'Overlap Yellow')
+      AND (CAST(DeviceId AS VARCHAR), EventValue) IN (
+          SELECT (DeviceId, EventValue) FROM invalid WHERE EventClass = 'Overlap Red')
+),
+found AS (
+    SELECT red.DeviceId, red.EventValue, red.StartTime AS RedStart, yellow.StartTime AS YellowStart,
+           green.StartTime AS GreenStart, GREATEST(green.EndTime, yellow.EndTime) AS SpanEnd
+    FROM invalid AS red
+    JOIN near AS yellow
+      ON CAST(yellow.DeviceId AS VARCHAR) = red.DeviceId AND yellow.EventValue = red.EventValue
+     AND yellow.EventClass = 'Overlap Yellow' AND yellow.EndTime = red.StartTime
+    JOIN near AS green
+      ON CAST(green.DeviceId AS VARCHAR) = red.DeviceId AND green.EventValue = red.EventValue
+     AND green.EventClass = 'Green' AND green.EndTime > red.StartTime
+     AND green.StartTime >= yellow.StartTime AND green.StartTime < yellow.EndTime
+    WHERE red.EventClass = 'Overlap Red'
+),
+kept AS (
+    SELECT * FROM found
+    WHERE NOT EXISTS (
+        SELECT 1 FROM invalid
+        WHERE invalid.DeviceId = found.DeviceId
+          AND invalid.StartTime < found.SpanEnd AND found.YellowStart < invalid.EndTime
+          AND (invalid.EventClass <> 'Overlap Red' OR invalid.EventValue <> found.EventValue
+               OR invalid.StartTime <> found.RedStart)
+    )
+)
+SELECT near.* FROM near
+WHERE EXISTS (
+    SELECT 1 FROM kept
+    WHERE kept.DeviceId = CAST(near.DeviceId AS VARCHAR) AND kept.EventValue = near.EventValue
+      AND near.StartTime = CASE near.EventClass WHEN 'Green' THEN kept.GreenStart ELSE kept.YellowStart END
+)
+""".format(validity_classes=', '.join(f"'{name}'" for name in VALIDITY_CLASSES))
+
 CLEAN_TIMELINE_CTES = """
 clean_timeline AS (
     SELECT * FROM clean_indications{device_filter}
@@ -365,6 +416,7 @@ def run_conflict_queries(timeline: pd.DataFrame, queries: dict, open_spans: Opti
         con.register('timeline_input', timeline)
         con.register('open_input', open_spans if open_spans is not None else open_intervals(None, None, None))
         con.execute(CLEAN_TIMELINE_SQL)
+        con.execute(UNENDED_RED_SQL)
         con.unregister('timeline_input')
         con.unregister('open_input')
         return {name: con.execute(sql).df() for name, sql in queries.items()}

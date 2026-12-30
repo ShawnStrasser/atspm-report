@@ -36,14 +36,15 @@ from .table_generation import (
     MAXOUT_HOURLY_HEADER,
     SPARKLINE_EXPECTED_NOTE,
 )
-from .atspm_detector_health import ALERT_TYPE as ATSPM_DETECTOR_HEALTH, FAULT_STATUSES, PED, VEHICLE
+from .atspm_detector_health import ALERT_TYPE as ATSPM_DETECTOR_HEALTH, FAULT_STATUSES, PED, VEHICLE, replaced_lines
 from .preempt_cascade import SECTION_EV, SECTION_RAIL, SECTION_TSP
 from .coordination_check import (
     ALERT_TYPE as COORDINATION_ALERT_TYPE,
     SECTION_TITLE as COORDINATION_TITLE,
 )
-from .signal_focus import SECTION_TITLE as SIGNAL_FOCUS_TITLE, SERVICE_ROW as FOCUS_SERVICE_ROW, CHART_DELAY as FOCUS_CHART_DELAY
+from .signal_focus import SECTION_TITLE as SIGNAL_FOCUS_TITLE, SERVICE_ROW as FOCUS_SERVICE_ROW, SERVED_LESS_ROW as FOCUS_SERVED_LESS_ROW, CHART_DELAY as FOCUS_CHART_DELAY
 from .detector_triage import URGENT_COLOUR
+from .area_events import area_lines
 from . import measure_checks, measure_section, timing_insights
 from .utils import log_message
 
@@ -88,6 +89,9 @@ def _insight_sections(alerts, ongoing, signals_df, region, rows, figures, ongoin
         total_later = _waiting_total(waiting, timing_insights.ALERT_TYPE, total_later,
                                      lambda frame: timing_insights.prepare_insight_table(frame, signals_df, region, 1, check))
         height = timing_insights.chart_height_inches(check)*inch
+        if check == timing_insights.CYCLE_LONG:
+            from .cycle_demand import chart_height_inches as cycle_height
+            height = cycle_height()*inch
         mine = [fig for fig, reg, chk in (figures or []) if reg == region and chk == check]
         if not table_rows.empty:
             if not found:
@@ -163,6 +167,10 @@ ATSPM_PED_HEALTH_TITLE = 'Pedestrian Button Health'
 # most costly first, with their charts; then those with no measured effect, which still need fixing for the data.
 ATSPM_HARM_TABLE = 'Affecting Operations'
 ATSPM_DATA_TABLE = 'Data Only - not Affecting Operations'
+# One line per fault that came over many signals at the same time (area_events).
+AREA_EVENT_TITLE = 'Area Events'
+# One line per signal whose detection was replaced (atspm_detector_health.replaced_lines).
+REPLACED_TITLE = 'Detection Replaced'
 
 
 def _atspm_detector_health_rows(alerts, signals_df, statuses, region, max_rows, story_header, detector_type=VEHICLE,
@@ -338,7 +346,7 @@ def _focus_table(told: list, drawn: set, styles) -> Table:
     for row in told:
         charted = [] if row.get('no_chart') else [line for line in row['lines'] if line['chart'] in drawn]
         kind = f"<b>{escape(row['type'])}</b>"
-        if row['type'] == FOCUS_SERVICE_ROW:     # the most urgent problem the report tells
+        if row['type'] in (FOCUS_SERVICE_ROW, FOCUS_SERVED_LESS_ROW):     # the most urgent problem the report tells
             kind = f"<font color='{URGENT_COLOUR}'>{kind}</font>"
         kind += '' if charted else '<br/><i>No chart</i>'
         lines = [escape(line['text'] if line['chart'] in drawn else line.get('detail', line['text']))
@@ -649,6 +657,7 @@ def _generate_pdf_report(
         overlap_conflicts_df: Optional[pd.DataFrame] = None,
         same_movement_color_conflicts_df: Optional[pd.DataFrame] = None,
         alarms_df: Optional[pd.DataFrame] = None,
+        power_outages_df: Optional[pd.DataFrame] = None,
         preempt_alerts_df: Optional[pd.DataFrame] = None,
         atspm_detector_health_df: Optional[pd.DataFrame] = None,
         atspm_detector_hourly: Optional[Dict[tuple, list]] = None,
@@ -698,7 +707,7 @@ def _generate_pdf_report(
         insight_waiting: every new Timing Insight before the reports chose theirs, for the tables' totals.
 
     table_signal_limits: signals a table lists (0 or missing: no limit), keys 'data_only' (Detector Health Data Only, new
-        and ongoing), 'phase_skips' (new and ongoing) and 'alarms' (Controller Alarms, the most alarms first).
+        and ongoing), 'phase_skips' (new and ongoing) and 'alarms' (Controller Alarms, the longest in flash first).
     ongoing_rotated: the ongoing alerts were already cut to what each region's report shows (table_limits.rotate_ongoing),
         so a region's Ongoing tables list all of theirs; All Regions keeps its row limits over what the regions listed.
         Coordination and the system outages keep their own limits.
@@ -723,6 +732,7 @@ def _generate_pdf_report(
         overlap_conflicts_df: Conflicting phase/overlap indications after suppression
         same_movement_color_conflicts_df: Same phase/overlap multi-color conflicts after suppression
         alarms_df: Controller alarms listed this run (never suppressed)
+        power_outages_df: The day's power outages of an area (alarm_processing.power_outages), a Controller Alarms row each
         preempt_alerts_df: Preempt frequency shift alerts after suppression
         atspm_detector_hourly: {(DeviceId, Detector): actuations per hour} for the sparkline of
             the detector health tables
@@ -999,13 +1009,14 @@ def _generate_pdf_report(
             content.extend(_signal_focus_section(region_focus_rows, signal_focus_figures, styles))
 
         # Section: Controller Alarms
-        if alarms_df is not None and not alarms_df.empty and signals_df is not None:
+        if signals_df is not None and any(df is not None and not df.empty for df in (alarms_df, power_outages_df)):
             region_alarm_rows, total_alarm_alerts = prepare_alarms_table(
                 alarms_df,
                 signals_df,
                 region=region,
                 max_rows=max_table_rows,
                 max_signals=table_signal_limits.get('alarms', 0),
+                outages=power_outages_df,
             )
         else:
             region_alarm_rows = pd.DataFrame()
@@ -1386,7 +1397,9 @@ def _generate_pdf_report(
             return parts
 
         atspm_chart = dict(height=None, width=7.5*inch)
-        if not (region_atspm_fault_rows.empty and region_atspm_closure_rows.empty and region_atspm_plan_rows.empty):
+        region_area_lines = area_lines(atspm_detector_health_df, signals_df, region)
+        region_replaced_lines = replaced_lines(atspm_detector_health_df, signals_df, region)
+        if region_area_lines or region_replaced_lines or not (region_atspm_fault_rows.empty and region_atspm_closure_rows.empty and region_atspm_plan_rows.empty):
             fault_table = []
             if not region_atspm_fault_rows.empty:
                 fault_table = create_reportlab_table(
@@ -1424,6 +1437,12 @@ def _generate_pdf_report(
                 content.extend(_delay_note(_tells_delay(region_atspm_fault_rows), styles))
                 content.append(Spacer(1, 0.3*inch))
                 content.extend(_chart_flowables(region_atspm_health_figures.get('fault', []), **atspm_chart))
+            for title, lines in ((AREA_EVENT_TITLE, region_area_lines), (REPLACED_TITLE, region_replaced_lines)):
+                if lines:
+                    content.append(Paragraph(title, styles['SubsectionHeading']))
+                    content.append(Spacer(1, 0.1*inch))
+                    content.extend(Paragraph(escape(line), styles['Normal']) for line in lines)
+                    content.append(Spacer(1, 0.3*inch))
             for rows, total, title, key, limit in (
                     (region_atspm_closure_rows, total_atspm_closures, 'Lane Closures', 'closure', closure_limit),
                     (region_atspm_plan_rows, total_atspm_plans, 'Timing Plan Changes', 'plan', plan_limit)):

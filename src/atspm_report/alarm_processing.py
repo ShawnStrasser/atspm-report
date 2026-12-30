@@ -13,6 +13,12 @@ carrying its accumulated history.
 
 Timeline only ever covers a single day, so the six-week totals are accumulated
 across runs in a small history file rather than recomputed from raw events.
+
+What counts as one alarm: a manual flash under manual_flash_min_seconds is left out,
+cycle fault records within cycle_fault_gap_seconds of each other are one fault, and
+signals of a region that start up together (power_outage_signals within
+power_outage_seconds) are one row, "Power outage in the area", instead of a startup
+flash at each. Flashes are ranked by the time in flash that day.
 """
 
 import pandas as pd
@@ -83,41 +89,192 @@ ALARM_ALERT_COLUMNS = ['DeviceId', 'AlarmType', 'Date', 'DayCount', 'TotalCount'
 # Six weeks, inclusive of the report day.
 ALARM_HISTORY_DAYS = 42
 
+# Configuration keys of the rules below, with their defaults (0 switches a rule off).
+MANUAL_FLASH, STARTUP_FLASH, CYCLE_FAULT = 'Flash - Local Manual', 'Flash - Startup', 'Cycle Fault'
+ALARM_DEFAULTS = {
+    # A manual flash shorter than this is someone at the cabinet: 85 of the 130 from 12/8 to 12/23/2026.
+    'manual_flash_min_seconds': 10,
+    # A cycle fault is often logged as two records 0.1 to 0.2 s apart (174 = 1, then 65).
+    'cycle_fault_gap_seconds': 5,
+    # Signals of a region starting up this close together lost power together.
+    'power_outage_signals': 3,
+    'power_outage_seconds': 5,
+}
+# A flash carried over from the day before, or ranked by its length, needs this much of the day.
+FLASH_DAY_MIN_SECONDS = 10
+# A startup flash this long is told at its signal, power outage or not.
+STARTUP_FLASH_MAX_SECONDS = 60
+POWER_RESTORED_EVENT = 184
+POWER_OUTAGE_ALARM = 'Power outage in the area'
+POWER_OUTAGE_COLUMNS = ['Region', 'Start', 'End', 'DeviceIds', 'Signals']
+
 
 def _empty_history() -> pd.DataFrame:
     return pd.DataFrame(columns=ALARM_HISTORY_COLUMNS)
 
 
-def summarize_daily_alarms(timeline: pd.DataFrame) -> pd.DataFrame:
+def alarm_rows(timeline: pd.DataFrame) -> pd.DataFrame:
+    """The timeline's reported alarm rows: DeviceId, AlarmType, StartTime and EndTime (NaT: still on when the data
+    ended), one per alarm record. An alarm still on at the end of a run has a 60-second row with EventValue 0, and a
+    second row with its true end once it is over: the second is kept."""
+    columns = ['DeviceId', 'AlarmType', 'StartTime', 'EndTime']
+    if timeline is None or timeline.empty or 'EventClass' not in timeline.columns:
+        return pd.DataFrame(columns=columns).astype({'StartTime': 'datetime64[us]', 'EndTime': 'datetime64[us]'})
+    found = timeline[timeline['EventClass'].isin(ALARM_EVENT_CLASSES)]
+    rows = pd.DataFrame({
+        'DeviceId': found['DeviceId'].astype(str),
+        'AlarmType': found['EventClass'].astype(str),
+        'StartTime': pd.to_datetime(found['StartTime'], errors='coerce'),
+        'EndTime': pd.to_datetime(found['EndTime'], errors='coerce') if 'EndTime' in found.columns else pd.NaT,
+    }).dropna(subset=['StartTime'])
+    if 'EventValue' in found.columns:
+        still_on = pd.to_numeric(found['EventValue'], errors='coerce').loc[rows.index] == 0
+        still_on &= rows['EndTime'] - rows['StartTime'] == pd.Timedelta(seconds=60)
+        rows['EndTime'] = rows['EndTime'].mask(still_on.to_numpy(bool))
+    rows = rows.sort_values(['DeviceId', 'AlarmType', 'StartTime', 'EndTime'], na_position='last', kind='stable')
+    rows = rows.drop_duplicates(['DeviceId', 'AlarmType', 'StartTime']).reset_index(drop=True)[columns]
+    # One with no end that was logged again: on until then at the latest.
+    rows['EndTime'] = rows['EndTime'].fillna(rows.groupby(['DeviceId', 'AlarmType'])['StartTime'].shift(-1))
+    return rows
+
+
+def merge_alarm_records(rows: pd.DataFrame, cycle_fault_gap_seconds: float = 0) -> pd.DataFrame:
+    """alarm_rows() with the records of one alarm as one row: a flash logged again while still on (controllers log their
+    flash state again at midnight) and, with cycle_fault_gap_seconds, cycle fault records that close to each other or
+    one running into the next."""
+    if rows.empty:
+        return rows
+    key = [rows['DeviceId'], rows['AlarmType']]
+    since_start = rows['StartTime'] - rows.groupby(key)['StartTime'].shift()
+    touches = rows['StartTime'] <= rows.groupby(key)['EndTime'].shift()
+    fault = rows['AlarmType'] == CYCLE_FAULT
+    same = touches & rows['AlarmType'].isin(FLASH_EVENT_CLASSES)
+    if cycle_fault_gap_seconds:
+        same |= fault & (touches | (since_start <= pd.Timedelta(seconds=cycle_fault_gap_seconds)))
+    return rows.assign(_n=(~same).cumsum()).groupby('_n').agg(
+        DeviceId=('DeviceId', 'first'), AlarmType=('AlarmType', 'first'), StartTime=('StartTime', 'first'),
+        EndTime=('EndTime', lambda ends: ends.iloc[-1])).reset_index(drop=True)
+
+
+def summarize_daily_alarms(timeline: pd.DataFrame, manual_flash_min_seconds: float = 0, cycle_fault_gap_seconds: float = 0,
+                           until=None, reported: pd.DataFrame = None) -> pd.DataFrame:
     """Collapse timeline alarm intervals into one row per device, type and day.
 
-    Returns columns DeviceId, AlarmType, Date, Count, LatestAlarm. Count is the
-    number of alarm occurrences that started that day; LatestAlarm is the last
-    such start time. An alarm reported at once and again when it ended has two
-    rows with the same start: it counts once.
+    Returns columns DeviceId, AlarmType, Date, Count, LatestAlarm, FlashSeconds and StillInFlash. Count is the
+    number of alarms of that day (a flash on over midnight counts on each day it was on); LatestAlarm the start of
+    the last one. An alarm reported at once and again when it ended has two rows with the same start: it counts
+    once. FlashSeconds is the time in flash that day (None for an alarm that is no flash, or without EndTime) and
+    StillInFlash whether the flash had not ended when the day, or the data, did.
+
+    manual_flash_min_seconds: a manual flash shorter than this is left out. cycle_fault_gap_seconds: cycle fault
+    records that close to each other are one. until: the end of the data (default: the end of the last day in the
+    timeline). reported: the days each signal sent data (DeviceId, Date): a flash that never ended is carried on
+    only over those days.
     """
-    if timeline is None or timeline.empty or 'EventClass' not in timeline.columns:
-        return _empty_history()
+    columns = ALARM_HISTORY_COLUMNS + ['FlashSeconds', 'StillInFlash']
+    rows = merge_alarm_records(alarm_rows(timeline), cycle_fault_gap_seconds)
+    if rows.empty:
+        return pd.DataFrame(columns=columns)
+    until = pd.Timestamp(until) if until is not None else (
+        pd.to_datetime(timeline['StartTime'], errors='coerce').max().normalize() + pd.Timedelta(days=1))
+    timed = 'EndTime' in timeline.columns
+    if timed and manual_flash_min_seconds:
+        seconds = (rows['EndTime'] - rows['StartTime']).dt.total_seconds()
+        rows = rows[~((rows['AlarmType'] == MANUAL_FLASH) & (seconds < manual_flash_min_seconds))]
+    rows = rows[rows['StartTime'] < until]
+    sent = None
+    if reported is not None and not reported.empty:
+        sent = set(zip(reported['DeviceId'].astype(str), pd.to_datetime(reported['Date']).dt.normalize()))
+    day, daily = pd.Timedelta(days=1), []
+    for row in rows.itertuples(index=False):
+        first = row.StartTime.normalize()
+        flash = timed and row.AlarmType in FLASH_EVENT_CLASSES
+        end = until if pd.isna(row.EndTime) else min(row.EndTime, until)
+        date = first
+        while date == first or (flash and date < end):
+            day_end = min(date + day, until)
+            seconds = (min(end, day_end) - max(row.StartTime, date)).total_seconds() if flash else None
+            if date == first or (seconds >= FLASH_DAY_MIN_SECONDS and (
+                    pd.notna(row.EndTime) or sent is None or (row.DeviceId, date) in sent)):
+                daily.append((row.DeviceId, row.AlarmType, date, row.StartTime, seconds, flash and end >= day_end))
+            date += day
+    if not daily:
+        return pd.DataFrame(columns=columns)
+    daily = pd.DataFrame(daily, columns=['DeviceId', 'AlarmType', 'Date', 'StartTime', 'FlashSeconds', 'StillInFlash'])
+    daily['FlashSeconds'] = pd.to_numeric(daily['FlashSeconds'])
+    return daily.groupby(['DeviceId', 'AlarmType', 'Date'], as_index=False).agg(
+        Count=('StartTime', 'size'), LatestAlarm=('StartTime', 'max'),
+        FlashSeconds=('FlashSeconds', lambda s: s.sum(min_count=1)), StillInFlash=('StillInFlash', 'any'))[columns]
 
-    alarms = timeline[timeline['EventClass'].isin(ALARM_EVENT_CLASSES)].copy()
-    if alarms.empty:
-        return _empty_history()
 
-    alarms['StartTime'] = pd.to_datetime(alarms['StartTime'], errors='coerce')
-    alarms = alarms.dropna(subset=['StartTime'])
-    if alarms.empty:
-        return _empty_history()
+def with_flash_time(alarms: pd.DataFrame, daily_alarms: pd.DataFrame) -> pd.DataFrame:
+    """The alarm rows of the report day with FlashSeconds and StillInFlash (summarize_daily_alarms). A flash input that
+    flipped while the signal kept cycling (KeptCycling, verify_flash_alarms) was no time in flash."""
+    if alarms is None or alarms.empty or daily_alarms is None or 'FlashSeconds' not in daily_alarms.columns:
+        return alarms
+    keys = ['DeviceId', 'AlarmType', 'Date']
+    out = alarms.merge(daily_alarms[keys + ['FlashSeconds', 'StillInFlash']], on=keys, how='left')
+    out['StillInFlash'] = out['StillInFlash'].map(lambda v: v is True or v == True)   # noqa: E712 (NaN where there is none)
+    if 'KeptCycling' in out.columns:
+        kept = out['KeptCycling'].map(lambda v: v is True)
+        out['FlashSeconds'] = out['FlashSeconds'].mask(kept)
+        out.loc[kept, 'StillInFlash'] = False
+    return out
 
-    alarms['DeviceId'] = alarms['DeviceId'].astype(str)
-    alarms['AlarmType'] = alarms['EventClass'].astype(str)
-    alarms['Date'] = alarms['StartTime'].dt.normalize()
-    alarms = alarms.drop_duplicates(['DeviceId', 'AlarmType', 'StartTime'])
 
-    daily = (
-        alarms.groupby(['DeviceId', 'AlarmType', 'Date'], as_index=False)
-        .agg(Count=('StartTime', 'size'), LatestAlarm=('StartTime', 'max'))
-    )
-    return daily[ALARM_HISTORY_COLUMNS]
+def power_outages(timeline: pd.DataFrame, controller_events, signals: pd.DataFrame, report_day, min_signals: int = 3,
+                  within_seconds: float = 5) -> tuple:
+    """(outages, start_ups) of the report day. outages (POWER_OUTAGE_COLUMNS): each time min_signals or more signals of a
+    region started up within within_seconds of each other, with their names. start_ups: every start-up (DeviceId,
+    StartTime, Outage: whether it was one of those). A start-up is a startup flash of the timeline or, with
+    controller_events, the controller's power restored event (184), which some log without a startup flash."""
+    none = pd.DataFrame(columns=POWER_OUTAGE_COLUMNS), pd.DataFrame(columns=['DeviceId', 'StartTime', 'Outage'])
+    if not min_signals or report_day is None or signals is None or 'Region' not in signals.columns:
+        return none
+    start = pd.Timestamp(report_day).normalize()
+    end = start + pd.Timedelta(days=1)
+    rows = alarm_rows(timeline)
+    parts = [rows.loc[(rows['AlarmType'] == STARTUP_FLASH) & (rows['StartTime'] >= start) & (rows['StartTime'] < end),
+                      ['DeviceId', 'StartTime']]]
+    if controller_events is not None:
+        parts.append(query_table(controller_events, f"""
+            SELECT DISTINCT CAST(DeviceId AS VARCHAR) AS DeviceId, CAST(TimeStamp AS TIMESTAMP) AS StartTime FROM raw
+            WHERE EventId = {POWER_RESTORED_EVENT} AND TimeStamp >= {sql_time(start)} AND TimeStamp < {sql_time(end)}"""))
+    parts = [part for part in parts if not part.empty]
+    if not parts:
+        return none
+    info = signals.assign(DeviceId=signals['DeviceId'].astype(str)).drop_duplicates('DeviceId')[['DeviceId', 'Name', 'Region']]
+    found = pd.concat(parts, ignore_index=True).drop_duplicates().merge(info, on='DeviceId')
+    found = found.assign(StartTime=pd.to_datetime(found['StartTime'])).sort_values('StartTime', kind='stable')
+    found['Outage'] = False
+    outages, within = [], pd.Timedelta(seconds=within_seconds)
+    for region, rows in found.groupby('Region'):
+        rows = rows.reset_index()
+        i = 0
+        while i < len(rows):
+            group = rows[(rows.index >= i) & (rows['StartTime'] <= rows['StartTime'].iloc[i] + within)]
+            if group['DeviceId'].nunique() < min_signals:
+                i += 1
+                continue
+            found.loc[group['index'], 'Outage'] = True
+            members = group.drop_duplicates('DeviceId').sort_values('Name')
+            outages.append((region, group['StartTime'].iloc[0], group['StartTime'].iloc[-1], members['DeviceId'].tolist(),
+                            members['Name'].astype(str).tolist()))
+            i = int(group.index[-1]) + 1
+    outages = pd.DataFrame(outages, columns=POWER_OUTAGE_COLUMNS).sort_values('Start', kind='stable').reset_index(drop=True)
+    return outages, found[['DeviceId', 'StartTime', 'Outage']].reset_index(drop=True)
+
+
+def without_outage_start_ups(alarms: pd.DataFrame, start_ups: pd.DataFrame) -> pd.DataFrame:
+    """The alarm rows without the startup flash of a signal whose every start-up of the day was in a power outage of the area.
+    One whose startup flash went on (over STARTUP_FLASH_MAX_SECONDS, or not over yet) stays."""
+    if alarms is None or alarms.empty or start_ups is None or start_ups.empty:
+        return alarms
+    shared = start_ups.groupby('DeviceId')['Outage'].all()
+    told = (alarms['AlarmType'] == STARTUP_FLASH) & alarms['DeviceId'].astype(str).isin(shared[shared].index)
+    if 'FlashSeconds' in alarms.columns:
+        told &= ~((alarms['FlashSeconds'] > STARTUP_FLASH_MAX_SECONDS) | alarms['StillInFlash'])
+    return alarms[~told].reset_index(drop=True)
 
 
 def update_alarm_history(
@@ -125,11 +282,13 @@ def update_alarm_history(
     past_history: pd.DataFrame,
     retention_days: int = ALARM_HISTORY_DAYS,
     verbosity: int = 1,
+    recomputed=None,
 ) -> pd.DataFrame:
     """Merge today's counts into the stored history and drop anything expired.
 
     Rows for a date already present are replaced rather than added, so re-running
-    the report for the same day does not inflate the totals.
+    the report for the same day does not inflate the totals. recomputed: every date
+    this run counted, so that one whose alarms are all left out now loses its old rows.
     """
     history = past_history.copy() if past_history is not None and not past_history.empty else _empty_history()
     if not history.empty:
@@ -139,10 +298,10 @@ def update_alarm_history(
         history['LatestAlarm'] = pd.to_datetime(history['LatestAlarm'], errors='coerce')
         history = history.dropna(subset=['Date'])
 
-    new_rows = daily_alarms if daily_alarms is not None else _empty_history()
-    if not new_rows.empty and not history.empty:
-        # Replace, don't append, for dates this run recomputed.
-        refreshed_dates = set(new_rows['Date'].unique())
+    new_rows = daily_alarms.reindex(columns=ALARM_HISTORY_COLUMNS) if daily_alarms is not None else _empty_history()
+    # Replace, don't append, for dates this run recomputed.
+    refreshed_dates = set(pd.to_datetime(new_rows['Date'])) | {pd.Timestamp(d) for d in (recomputed if recomputed is not None else ())}
+    if refreshed_dates and not history.empty:
         history = history[~history['Date'].isin(refreshed_dates)]
 
     combined = pd.concat(
@@ -246,7 +405,8 @@ def build_alarm_alerts(
 #  * 'MMU Flash' (174) and 'Flash - MMU' (173) are the same flash: the 174 row is left out where the 173 one is there.
 # Automatic flash (a time-of-day schedule) is never an alarm here (UNREPORTED_FLASH_EVENT_CLASSES).
 
-FLASH_EVENT_IDS = (1, 173, 174)
+# 184, power restored, tells the start-ups of a power outage (power_outages).
+FLASH_EVENT_IDS = (1, 173, 174, POWER_RESTORED_EVENT)
 FLASH_GREEN_SECONDS = 180
 FLASH_BURST_SECONDS = 60
 # Flash alarms that are urgent while still on (and the signal not cycling through them).

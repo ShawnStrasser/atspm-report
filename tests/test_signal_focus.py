@@ -7,7 +7,7 @@ from atspm_report import ReportGenerator
 from atspm_report.atspm_detector_health import listed_alerts
 from atspm_report.detector_triage import DATA_ONLY, OTHER_PHASES, SERVICE_LOST
 from atspm_report.signal_focus import (
-    HARM_ROW, MISSING, ROW_ORDER, SECTION_EXPLANATION, SERVICE_ROW, _signal_rows, build_signal_focus, clearance_severity, collect_problems, hidden_signals, rank_signals,
+    HARM_ROW, MISSING, ROW_ORDER, SECTION_EXPLANATION, SERVED_LESS_ROW, SERVICE_ROW, _signal_rows, build_signal_focus, clearance_severity, collect_problems, hidden_signals, rank_signals,
 )
 from atspm_report.data_processing import detect_feed_stop, mark_open_periods, process_missing_data, trim_findings_to_stop
 from atspm_report.generator import _usual_by_hour
@@ -100,7 +100,9 @@ def test_a_phase_that_stopped_serving_is_in_by_itself_and_first():
     listed = rank_signals(problems)
     assert listed['DeviceId'].tolist() == ['E', 'A']
     rows, _ = _signal_rows(problems[problems['DeviceId'] == 'E'])
-    assert rows[0]['type'] == SERVICE_ROW
+    assert rows[0]['type'] == SERVED_LESS_ROW       # it got 1 green
+    problems, _ = problems_of(atspm_detector_health=[health('E', 15, tier=SERVICE_LOST, impact='Ph2 got 0 greens against 14 normal over 5 h')])
+    assert _signal_rows(problems)[0][0]['type'] == SERVICE_ROW
 
 
 def test_faults_judged_as_one_event_tell_its_effect_once():

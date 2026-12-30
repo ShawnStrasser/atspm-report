@@ -157,6 +157,18 @@ def test_a_dead_detector_whose_phase_runs_to_its_max_keeps_alerting():
                                                                 config=plain, detector_config=detectors)
     assert 'Det 5' not in detector_lines(plain)
 
+
+def test_measure_tables_read_the_columns_they_have():
+    """A measure table without an optional column (approach_delay without the queue model's Queue_Delay_Seconds) is still
+    read; a missing table is left out."""
+    con, signals, latest, frames = _database()
+    con.execute('CREATE TABLE approach_delay (TimeStamp TIMESTAMP, DeviceId VARCHAR, Phase INTEGER, Delay_Seconds DOUBLE, '
+                'Queued_Delay_Seconds DOUBLE)')
+    inputs = connection.load_inputs(con, latest - pd.Timedelta(days=1), signals=signals, config=CONFIG)
+    assert inputs['approach_delay'].columns == ['TimeStamp', 'DeviceId', 'Phase', 'Delay_Seconds', 'Queued_Delay_Seconds']
+    assert 'split_failures' not in inputs
+
+
 def test_a_dead_detector_that_never_alerted_is_carried_with_carry_unalerted_dead_detectors():
     # 2B552, 11/13: died between two reports' windows, so atspm-detector never judged it and it never alerted
     con, signals, detectors = _dead_detector_database()
@@ -172,3 +184,13 @@ def test_a_dead_detector_that_never_alerted_is_carried_with_carry_unalerted_dead
     config = {**CONFIG, 'carry_dead_detectors': True, 'hide_resolved_faults': True}
     assert 'Det 5' not in detector_lines({**config, 'carry_unalerted_dead_detectors': False})
     assert 'Det 5 silent' in detector_lines({**config, 'carry_unalerted_dead_detectors': True})
+
+
+def test_a_replaced_detection_is_read_without_a_detector():
+    con, signals, detectors = _dead_detector_database()
+    con.execute("""UPDATE detector_health_findings SET DetectorType = 'Vehicle', "Start" = '2026-12-07 09:34', "End" = '2026-12-08',
+                   Label = 'detection replaced', Detail = 'detection replaced at about 2026-12-07 09:34' WHERE TimeStamp = '2026-12-08'""")
+    result = connection.run(con, pd.Timestamp('2026-12-07').date(), signals=signals, config=CONFIG, detector_config=detectors)
+    alerts = result['alerts']['atspm_detector_health']
+    assert alerts['Issue'].tolist() == ['detection_replaced']
+    assert alerts['Reason'].tolist() == ['Detection replaced at about 09:34 on Mon 12/7']

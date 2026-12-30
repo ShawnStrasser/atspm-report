@@ -1,5 +1,5 @@
-"""Checks on controller events (controller_event_checks): manual control, interval advance, stop time, power failures,
-preempt max presence and TSP, from synthetic raw events."""
+"""Checks on controller events (controller_event_checks): manual control, interval advance, stop time, power failures
+and TSP, from synthetic raw events."""
 import json
 import os
 import sys
@@ -47,8 +47,6 @@ def _scenario():
         _events('p1', [(_at(2), 182, 0), (_at(2, 0, 5), 184, 0)]),
         # one failure with nothing logged after it
         _events('p2', [(_at(23), 182, 0)]),
-        # preempt 2 held 14 minutes, timed out at max presence after 2
-        _events('x', [(_at(8), 102, 2), (_at(8, 2), 110, 2), (_at(8, 14), 104, 2), (_at(9), 102, 1), (_at(9, 1), 104, 1)]),
     ]
     # TSP: at t, number 1 checks in 12 times and never gets priority while number 2 does; t0 has number 1 only
     t, t0 = [], []
@@ -79,7 +77,6 @@ def test_each_check_tells_what_happened_when_and_how_long():
         ('s3', checks.STOP_TIME): 'Stop time on at 11/22 23:00 for 25.0 hours, still on at the end of the data, not during a preempt or flash.',
         ('p', checks.POWER_FAILURE): 'Power failed twice from 11/23 02:00, longest 12 minutes.',
         ('p2', checks.POWER_FAILURE): 'Power failed at 11/23 23:00; no power restored logged after it.',
-        ('x', checks.PREEMPT_MAX_PRESENCE): 'Preempt 2 call timed out at its max presence time at 11/23 08:02 (longest call 14 minutes).',
         ('t', checks.TSP_NOT_GRANTED): 'TSP 1: none of 12 check-ins got priority from 11/23 06:00 to 11/23 17:00, while other TSP numbers here did.',
         ('o', checks.TSP_NO_CHECK_OUT): 'TSP 1: 6 of 10 check-ins had no check-out within 10 minutes, first at 11/23 10:00.',
     }
@@ -110,7 +107,7 @@ def test_findings_go_to_signal_problems_and_connection_mode_reads_only_the_ids_n
     assert set(read.df()['EventId']) <= set(checks.CHECKS['stop_time_check_enabled'][1])
     assert pd.Timestamp(read.df()['TimeStamp'].min()) < DAY      # the lead-in day
     result = connection.run(con, DAY.date(), signals=signals, config={**off, **ALL_ON}, analytics_only=True)
-    assert set(result['controller_event_findings']['DeviceId']) == {'m', 's1', 's3', 'p', 'p2', 'x', 't', 'o'}
+    assert set(result['controller_event_findings']['DeviceId']) == {'m', 's1', 's3', 'p', 'p2', 't', 'o'}
     table = con.execute('SELECT DeviceId, Category, Lines, LastDay FROM atspm_report.signal_problems ORDER BY 1').df()
     assert (pd.to_datetime(table['LastDay']) == DAY).all()      # a period still on counts on the report day
     assert set(table['Category']) == {checks.CATEGORY}

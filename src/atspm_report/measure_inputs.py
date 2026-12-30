@@ -109,6 +109,23 @@ def holidays(start, end) -> list:
     return sorted(d.date() for d in days if pd.Timestamp(start).normalize() <= d <= pd.Timestamp(end))
 
 
+# The weeks around Christmas and New Year, as (first, last) month-day, both included. Their weekdays are no holidays (a report
+# goes out on them), but their traffic is no ordinary weekday's either: the measure trends leave them out.
+HOLIDAY_WEEKS = (('12-21', '01-03'),)
+
+
+def in_holiday_weeks(day, weeks=HOLIDAY_WEEKS) -> bool:
+    """Whether day, a weekday or not, is in one of the holiday weeks; a last day before the first is in the next year."""
+    label = f"{pd.Timestamp(day):%m-%d}"
+    return any(first <= label <= last if first <= last else label >= first or label <= last for first, last in weeks or ())
+
+
+def days_left_out(start, end, weeks=HOLIDAY_WEEKS) -> list:
+    """The days from start to end the measure trends leave out, as dates: the holidays and the weekdays of the holiday weeks."""
+    days = pd.date_range(pd.Timestamp(start).normalize(), pd.Timestamp(end))
+    return sorted(set(holidays(start, end)) | {d.date() for d in days if d.day_of_week < 5 and in_holiday_weeks(d, weeks)})
+
+
 # ---- Faults -------------------------------------------------------------------------------------------------------------
 
 def fault_spans(findings=None, detectors: Optional[pd.DataFrame] = None, timeline=None, minutes=None,

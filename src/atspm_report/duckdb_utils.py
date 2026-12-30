@@ -84,16 +84,18 @@ def quote_literal(value: str) -> str:
     return "'" + str(value).replace("'", "''") + "'"
 
 
-def query_table(data, sql: str, name: str = 'raw') -> pd.DataFrame:
+def query_table(data, sql: str, name: str = 'raw', copy: bool = False) -> pd.DataFrame:
     """Run sql with data (a DataFrame or DuckDB relation) as the table called name: a relation on its own connection, so
     only the result is read; a DataFrame copied into a table of a private in-memory connection first (a query that reads
-    the frame many times runs a hundred times slower on the frame itself)."""
-    if is_relation(data):
+    the frame many times runs a hundred times slower on the frame itself). copy: a relation is copied that way too, for a
+    long query whose joins DuckDB plans badly on a file scan (coordination holding on the raw event files, 2026-12-09: over
+    24 minutes on the scan, 3 s to copy and 5 s to run on the copy)."""
+    if is_relation(data) and not copy:
         return data.query(name, sql).df()
     con = duckdb.connect()
     try:
         con.execute("SET threads = 4")
-        con.register('_frame', data)
+        con.register('_frame', data.to_arrow_reader(1_000_000) if is_relation(data) else data)
         con.execute(f"CREATE TABLE {quote(name)} AS SELECT * FROM _frame")
         con.unregister('_frame')
         return con.execute(sql).df()

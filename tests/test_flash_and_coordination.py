@@ -109,8 +109,9 @@ def test_coordination_holding_finds_walk_overruns_and_a_slow_transition_on_one_m
     steady = _events('12', _coordinated('12') + [(-7200.0, 131, 9), (-7200.0, 132, 100), (-7200.0, 133, 0)])
     found = holding_findings(pd.concat([walk, slow, steady], ignore_index=True), DAY).set_index('DeviceId')
     assert set(found.index) == {'10', '11'} and (pd.to_datetime(found['Start']) >= DAY).all()
-    assert found.loc['10', 'Issue'] == 'not holding coordination' and found.loc['10', 'Cause'] == 'walk'
-    assert found.loc['10', 'Text'].startswith('The phase 4 walk runs past its split and keeps the signal out of step: '
+    assert found.loc['10', 'Issue'] == 'not holding coordination' and found.loc['10', 'Cause'] == 'oversized ped'
+    assert found.loc['10', 'Text'].startswith('Frequent oversized ped services, consider covering the ped with splits to keep '
+                                              'coordination in step. The phase 4 ped runs past its split: '
                                               'pattern 1 (100 s cycle) was out of step on ')
     assert found.loc['11', 'Issue'] == 'slow transition' and found.loc['11', 'Grade'] == 'review'
     assert found.loc['11', 'Text'] == 'Pattern 1 took 24 minutes to get back in step after the change at 11/23 06:00.'
@@ -132,3 +133,17 @@ def test_connection_mode_reads_the_raw_events_only_when_switched_on():
     table = con.execute('SELECT DeviceId, Category, Today, Lines FROM atspm_report.signal_problems ORDER BY 1').df()
     assert dict(zip(table['DeviceId'], table['Category'])) == {'1': 'Alarms', '10': 'Coordination', '2': 'Alarms', '3': 'Alarms'}
     assert json.loads(table.set_index('DeviceId').loc['10', 'Lines'])[0]['grade'] == 'urgent'
+
+
+def test_a_walk_past_its_split_every_cycle_is_named_only_with_walk_every_cycle():
+    # phase 4 walks past its split every cycle; every third cycle the controller lands back on time, so the in-step
+    # cycles had the walk too and the 1.5x test cannot name it (2B085 OR213 at Sunnyside/Harmony, 2026-12-08)
+    rows = _coordinated('20', walk_over=lambda k: True, late=lambda k: -10.0 if k and k % 3 == 0 else 0.0)
+    events = _events('20', rows)
+    before = holding_findings(events, DAY).set_index('DeviceId')
+    after = holding_findings(events, DAY, walk_every_cycle=True).set_index('DeviceId')
+    assert before.loc['20', 'Issue'] == after.loc['20', 'Issue'] == 'not holding coordination'
+    assert pd.isna(before.loc['20', 'Cause'])
+    assert after.loc['20', 'Cause'] == 'oversized ped' and after.loc['20', 'WalkPhase'] == 4
+    assert after.loc['20', 'Text'].startswith('Frequent oversized ped services, consider covering the ped with splits to keep '
+                                              'coordination in step. The phase 4 ped runs past its split: ')

@@ -12,6 +12,8 @@ from .data_processing import (
     process_missing_data,
     missing_data_by_hour,
     region_missing_by_hour,
+    own_missing_hours,
+    without_outage_only,
     detect_feed_stop,
     mark_open_periods,
     trim_findings_to_stop,
@@ -52,6 +54,11 @@ from .alarm_processing import (
     summarize_daily_alarms,
     update_alarm_history,
     build_alarm_alerts,
+    alarm_rows,
+    power_outages,
+    with_flash_time,
+    without_outage_start_ups,
+    ALARM_DEFAULTS,
     flash_verdicts,
     verify_flash_alarms,
 )
@@ -68,6 +75,8 @@ from .preempt_cascade import (
     TSP_CLASSES,
     USUAL_LENGTH_QUANTILES,
     build_bus_preempt_alerts,
+    build_timed_out_alerts,
+    add_track_greens,
     call_section,
     classify_preempt_calls,
     preempt_calls_from_timeline,
@@ -83,9 +92,10 @@ from .preempt_processing import (
     preempt_neighbours,
     rebuild_history_classes,
 )
-from .overlap_dual_indication_processing import dual_indications_frame, overlap_dual_indication_sql
+from .overlap_dual_indication_processing import dual_indications_frame, note_logging_errors, overlap_dual_indication_sql
 from .atspm_detector_health import (
     ALERT_TYPE as ATSPM_DETECTOR_HEALTH,
+    AREA_EVENT as ATSPM_AREA_EVENT,
     FINDING_COLUMNS as ATSPM_FINDING_COLUMNS,
     FAULT_STATUSES as ATSPM_FAULT_STATUSES,
     PED as ATSPM_PED,
@@ -110,7 +120,10 @@ from .phase_conflict_processing import (
     same_movement_color_conflict_sql,
     validate_timeline,
 )
-from .detector_triage import attach_triage, rank_detectors, silent_ped_phases, usual_detector_counts
+from .detector_triage import (
+    WEEKEND_HISTORY_DAYS, attach_triage, false_call_days, rank_detectors, silent_ped_phases, usual_detector_counts,
+)
+from .area_events import fold_area_events, fold_region_drops, mark_signal_events
 from .dead_detectors import carried_dead_detectors, carry_tiers
 from .signal_focus import (
     ALARMS as FOCUS_ALARMS,
@@ -152,6 +165,7 @@ from .measure_checks import (
     STEP_LOOKBACK_DAYS as DELAY_RISE_LOOKBACK_DAYS,
 )
 from . import timing_insights
+from . import cycle_demand
 from . import table_limits
 from . import today as today_check
 from .utils import log_message
@@ -203,8 +217,12 @@ def _history_sections(history: pd.DataFrame, rail_preempts=None) -> np.ndarray:
 
 
 def _attach_daily_counts(alerts: pd.DataFrame, history: pd.DataFrame, report_day, rail_preempts=None) -> pd.DataFrame:
-    """Fill DailyCounts (the trend sparkline) for preempt alerts that lack it, from the calls of the alert's section (Class)."""
+    """Fill DailyCounts (the trend sparkline) for preempt alerts that lack it, from the calls of the alert's section (Class),
+    and the calls a day before and in the last 7 days where the check gives none (Timed Out)."""
     alerts = alerts.copy()
+    for column in ('BaselinePerDay', 'RecentPerDay'):
+        if column not in alerts.columns:
+            alerts[column] = np.nan
     if 'DailyCounts' not in alerts.columns:
         alerts['DailyCounts'] = None
     missing = alerts['DailyCounts'].isna()
@@ -224,6 +242,10 @@ def _attach_daily_counts(alerts: pd.DataFrame, history: pd.DataFrame, report_day
             mine = mine[mine['Section'] == section]
         rows = mine.groupby('Date')['Count'].sum()
         alerts.at[idx, 'DailyCounts'] = [int(rows.get(d, 0)) for d in days]
+        recent = days > pd.Timestamp(report_day).normalize() - pd.Timedelta(days=7)
+        for column, part in (('BaselinePerDay', days[~recent]), ('RecentPerDay', days[recent])):
+            if pd.isna(alerts.at[idx, column]) and len(part):
+                alerts.at[idx, column] = sum(int(rows.get(d, 0)) for d in part) / len(part)
     return alerts
 
 
@@ -761,15 +783,16 @@ class ReportGenerator:
             - clearance_flash_event_classes (list[str]): Flash classes whose surroundings are excluded. Default: every flash class (see alarm_processing.FLASH_EVENT_CLASSES)
             - clearance_flash_cushion_seconds (float): Seconds either side of a flash alarm to exclude. Default: 600
             - clearance_max_enabled (bool): Also alert a phase yellow or red clearance whose usual duration (its median on
-              the report day) is over the MUTCD maximum (2009 MUTCD 4D.26, guidance: yellow 3 to 6 s, red clearance not over
-              6 s). Single intervals are not judged against it: red may vary. Adds MaxSeconds to the clearance alerts.
-              Default: False
+              the report day) is over the MUTCD maximum (MUTCD 11th Ed. 4F.17, guidance: yellow 3 to 6 s, red clearance not over
+              6 s), judged on 10 or more of its intervals in the day. Single intervals are not judged against it: red
+              may vary. Adds MaxSeconds to the clearance alerts. Default: True (on since 2026-12-10)
             - clearance_yellow_max_seconds / clearance_red_max_seconds (float): Those maximums. Defaults: 6.0, 6.0
             - overlap_missing_red_tolerance_seconds (float): How close an overlap yellow must land to
               the yellow median plus the red median before it is discarded as a missing Overlap Red
               begin event rather than reported as long. Default: 0.2
             - overlap_dual_indications_enabled (bool): Enable overlap dual indication detection. Default: False
             - overlap_dual_indication_phases (list[int]): Same-numbered phases/overlaps to analyze. Default: []
+            - known_logging_errors (dict[str, list[int]]): Signal code or name to the phases whose overlap the event log is known to get wrong; their rows get a note. Default: {}
             - general_phase_conflicts_enabled (bool): Enable standard phase conflict checks. Default: False
             - general_phase_conflict_excluded_signals (list[str]): Signal names/codes to skip for non-standard phasing. Default: []
             - general_phase_conflict_excluded_device_ids (list[str]): DeviceIds to skip for non-standard phasing. Default: []
@@ -790,8 +813,15 @@ class ReportGenerator:
               ongoing); new alerts left out are not filed in the history, so they come up on a later run. 0: no limit. Default: 10
             - phase_skip_table_signals (int): Signals listed in each report's phase skip tables, new and ongoing; new alerts
               left out are not filed. 0: no limit. Default: 5
-            - alarm_table_signals (int): Signals in each report's Controller Alarms table, the most alarms over the six weeks
-              first. 0: no limit. Default: 10
+            - alarm_table_signals (int): Signals in each report's Controller Alarms table, the longest in flash that day
+              first, then the most alarms over the six weeks. 0: no limit. Default: 10
+            - alarm_flash_time_enabled (bool): Rank the alarms by the time in flash that day and print it. False: by the
+              alarms over the six weeks alone. Default: True
+            - manual_flash_min_seconds (float): A manual flash shorter than this is not an alarm. 0: all are. Default: 10
+            - cycle_fault_gap_seconds (float): Cycle fault records this close to each other are one fault. 0: each counts. Default: 5
+            - power_outage_signals (int) / power_outage_seconds (float): This many signals of a region that start up within
+              this many seconds of each other are one row, 'Power outage in the area', and result 'power_outages'.
+              0 signals: off. Defaults: 3, 5
             - ongoing_rotation_enabled (bool): Each region's Ongoing tables show the signals waiting longest since they were
               last shown, the worse ones sooner (table_limits.rotate_ongoing): as many as the table's limit ('ongoing' in
               table_row_limits, else max_table_rows; the signal limits above where lower). The rest are still filed as told.
@@ -800,6 +830,25 @@ class ReportGenerator:
               other phases) and add the Impact column; needs atspm_detector_config, terminations, phase_wait and has_data,
               and for all its measures pedestrian, atspm_ped_inputs, detector_usual_counts and coordination_agg. It never
               changes which detectors alert. Default: False
+            - holidays_compared_with_weekends (bool): In the detector triage and carry_dead_detectors, compare the greens and
+              walks of a holiday (measure_inputs.holidays) or the day before one with weekend days and holidays, never with
+              ordinary weekdays, and leave such days out of the weekdays' normal. A phase that got any green on the holiday
+              itself is not told as served less for it. Default: True
+            - weekend_history_days (int): How far before the health window the last 4 weekend days a weekend fault is
+              compared with may lie; past historical_window_days they come from weekend_history. 0: only the inputs' own
+              days. Default: 42
+            - usual_greens_without_false_calls (bool): Leave out the days on which a detector of the phase was stuck on or
+              counted too high for an hour or more (atspm_detector_minutes, FalseCallMinutes) when a phase's usual greens
+              are worked out; with fewer than 3 other days, only a phase with no green at all is told. Default: True
+            - carry_skips_lane_closures (bool): carry_dead_detectors leaves out a detector told as a lane closure with no
+              count since. Default: True
+            - area_event_line_enabled (bool): 3 or more signals within 10 miles with 3 or more zones each stuck on in the
+              same hours (fog on cameras) are one line of the Detector Health section, naming the signals, instead of a row
+              per detector; needs Latitude and Longitude in signals (area_events). Default: True
+            - signal_event_row_enabled (bool): 5 or more detectors on 3 or more phases of a signal stuck on in the same hours
+              are one row (area_events). Default: True
+            - region_rain_line_enabled (bool): The advance zones of a region that count under 60% of what their phases' other
+              detectors give, many at the same time (radar in heavy rain), are one line (area_events). Default: False
             - coordination_clock_check_enabled (bool): Alert a signal whose clock is off against nearby signals' (its
               emergency vehicle calls line up with theirs a fixed time apart, as after a missed clock change); reads
               the stored preempt calls and needs Latitude/Longitude. Default: True
@@ -837,17 +886,34 @@ class ReportGenerator:
             - measure_check_days (int): Most days those three checks judge in one run: the report day and the earlier
               days the last report did not cover (by the detector health history, as its window), so a Monday run after
               a Friday run judges Friday to Sunday. Without that history, all of them. Default: 3
+            - holiday_weeks (list): Weeks, as ('MM-DD', 'MM-DD') first and last days, whose weekdays the delay, split failure
+              and platoon ratio checks leave out like holidays, and in which they tell nothing new. Default: [('12-21', '01-03')]
+            - missing_data_leave_out_outage_hours (bool): Missing data leaves out the hours in which 30% or more of the
+              signal's region had no records, and a signal with no other missing hours. Default: True
+            - preempt_timed_out_enabled (bool): Preempt calls terminated due to max presence on 3 or more of the last 7
+              days (event 110 in preempt_events). Default: True
+            - preempt_track_green_enabled (bool): Those rows also tell how often the track phase (the one green during
+              track clearance, from the events) turned green again on the report day with the call still on. Default: True
+            - timing_insights_days_with_data (bool): Timing Insights judge each signal on its last six weekdays with
+              data; False: on the last six weekdays. Default: True
             - timing_insights_enabled (bool): The Timing Insights section at the end of the report (timing_insights):
               Premature Gap-Out, Maxing Out despite Low Demand, Max Recall despite Detection, Needs More Green, Max Capacity
               and Downstream Bottleneck, judged over the last six weekdays; needs split_failures (with Green_Time) and
               terminations over those days, and uses pedestrian and coordination_agg, and actuations with the detector
               table's count zones for Downstream Bottleneck. Default: False
-            - long_cycle_check_enabled (bool): Timing Insights' Cycle Longer than Demand, one row per signal: a
-              coordinated cycle of 90 s or more while every side phase (not 2 or 6) gaps out on 80 % or more of its
-              greens, the side phases wait 45 s or more on average and phases 2 and 6 have split failures on under 2 % of
-              cycles, 2 hours a day on 3 of the last six weekdays. Needs split_failures (with Green_Time),
-              terminations, phase_wait and coordination_agg.
-              Runs without timing_insights_enabled. Default: False
+            - timing_insights_night_enabled (bool): Timing Insights' Maxing Out at Night: a phase running to its
+              maximum between 1:00 and 5:00 with almost no vehicles counted (timing_insights.NIGHT_ constants; needs
+              split_failures, terminations, the detector table and actuations). Runs without timing_insights_enabled.
+              Off until reviewed. Default: False
+            - timing_insights_capacity_cycle_enabled (bool): Max Capacity also tells a coordinated signal's cycle in its
+              hours at capacity when it is under 140 s (timing_insights.CAPACITY_LONGER_BELOW). Default: True
+            - cycle_demand_enabled (bool): Timing Insights' Cycle Longer than Demand: signals that run together on a
+              cycle of 90 s or more that even the busiest of them does not need (cycle_demand). Judges whole corridors:
+              the signals table's corridor column, else the signal pairs the coordination plan check learns, joined with
+              signals within a mile running the same cycle; a corridor with a signal at Max Capacity is never told (the
+              busiest signal sets the cycle). Needs split_failures, terminations, coordination_agg and actuations; the
+              clearances, walks and coordinated phases (event 152) come from the day's timeline and controller_events.
+              Runs without timing_insights_enabled. Default: True
             - poor_progression_check_enabled (bool): Timing Insights' Poor Progression: phase 2 or 6 with a platoon
               ratio of 0.85 or under in coordinated hours (200+ arrivals an hour, the other of the two not at 1.15 or
               over), 2 hours a day on 3 of the last six weekdays. Needs platoon_ratio and coordination_agg (with
@@ -867,11 +933,11 @@ class ReportGenerator:
               change. One day of data is enough. signal_problems category 'Coordination' (each line with its 'grade') and
               result 'coordination_holding'; no report section. Default: False
             - manual_control_check_enabled, interval_advance_check_enabled, stop_time_check_enabled,
-              power_failure_check_enabled, preempt_max_presence_check_enabled, tsp_not_granted_check_enabled,
+              power_failure_check_enabled, tsp_not_granted_check_enabled,
               tsp_check_out_check_enabled (bool): Checks on controller events from the raw events (controller_events; see
               controller_event_checks), each told for the report day: manual control on (with its interval advances),
               interval advances with manual control off, stop time outside a preempt or flash, repeated or long power
-              failures, preempt calls timed out at max presence, TSP check-ins never granted where other TSP numbers were,
+              failures, TSP check-ins never granted where other TSP numbers were,
               and TSP check-ins mostly without a check-out. signal_problems category 'Controller events' (each line
               'review') and result 'controller_event_findings'; no report section. Default: False
             - joke_index (int): Specific joke index. Default: None (auto-cycle by date)
@@ -899,6 +965,8 @@ class ReportGenerator:
             'carry_dead_detectors': False,
             # Carry one that never alerted too (it died between two reports' windows). On since 2026-12-14 (user).
             'carry_unalerted_dead_detectors': True,
+            # Not one told as a lane closure with no count since. On since 2026-12-29 (user).
+            'carry_skips_lane_closures': True,
             # A lasting change in delay per vehicle, split failures or platoon ratio is told only while the latest day of
             # data is still nearer the new level (measure_checks._still_changed; user, 2026-12-09). Not in a today-so-far run.
             'measure_changes_still_on': False,
@@ -907,6 +975,8 @@ class ReportGenerator:
             # Max outs and missing data already some days old when first judged. On since 2026-12-14 (user).
             'maxout_sustained_enabled': True,
             'missing_data_sustained_enabled': True,
+            # Missing data: leave out the hours in which 30 % or more of the region had no records. On since 2026-12-29 (user).
+            'missing_data_leave_out_outage_hours': True,
             'alert_retention_weeks': 104,
             'figures_per_device': 3,
             # Charts per Ongoing Issues table and report; None: figures_per_device. Preempt charts and coordination groups of
@@ -930,13 +1000,14 @@ class ReportGenerator:
             'clearance_stop_event_classes': ['Stop Time Input', 'Preempt'],
             'clearance_flash_event_classes': list(FLASH_EVENT_CLASSES),
             'clearance_flash_cushion_seconds': 600,
-            # A phase yellow or red whose usual duration is over the MUTCD maximum. Off until approved.
-            'clearance_max_enabled': False,
+            # A phase yellow or red whose usual duration is over the MUTCD maximum. On since 2026-12-10 (user).
+            'clearance_max_enabled': True,
             'clearance_yellow_max_seconds': 6.0,
             'clearance_red_max_seconds': 6.0,
             'overlap_missing_red_tolerance_seconds': 0.2,
             'overlap_dual_indications_enabled': False,
             'overlap_dual_indication_phases': [],
+            'known_logging_errors': {},
             'general_phase_conflicts_enabled': False,
             'general_phase_conflict_excluded_signals': [],
             'general_phase_conflict_excluded_device_ids': [],
@@ -956,9 +1027,21 @@ class ReportGenerator:
             'data_only_table_signals': 10,
             'phase_skip_table_signals': 5,
             'alarm_table_signals': 10,
+            # What counts as one alarm, and power outages (alarm_processing). On since 2026-12-29 (user).
+            **ALARM_DEFAULTS,
+            'alarm_flash_time_enabled': True,
             'ongoing_rotation_enabled': True,
             # Ranks the health tables by urgency. Off until approved.
             'detector_triage_enabled': False,
+            # What the triage compares with (detector_triage). On since 2026-12-29 (user).
+            'holidays_compared_with_weekends': True,
+            'weekend_history_days': WEEKEND_HISTORY_DAYS,
+            'usual_greens_without_false_calls': True,
+            # One line for a fault over an area, one row for one over a signal (area_events). On since 2026-12-29 (user).
+            'area_event_line_enabled': True,
+            'signal_event_row_enabled': True,
+            # Radar losing vehicles in the rain: off, seen on too few wet days.
+            'region_rain_line_enabled': False,
             'joke_index': None,
             'custom_logo_path': None,
             # Preempt numbers that are railroad preempts. Rail calls get the
@@ -974,6 +1057,12 @@ class ReportGenerator:
             # signals. Also drops an Increase whose calls nearby signals saw (real traffic) and marks the usual
             # call lengths on the charts. Needs the cascade review.
             'preempt_false_calls_enabled': True,
+            # Timed Out: a preempt call terminated due to max presence while it was still on (event 110 in
+            # preempt_events), on 3 or more of the last 7 days. On since 2026-12-10 (user).
+            'preempt_timed_out_enabled': True,
+            # Its row also counts how often the track phase turned green again that day with the preempt call still on.
+            # On since 2026-12-29 (user).
+            'preempt_track_green_enabled': True,
             # Preempt alert charts per region (alerts and information each).
             'preempt_figures': 6,
             # Controller clocks off against nearby signals, from the stored preempt calls: approved 2026-11-16.
@@ -996,16 +1085,25 @@ class ReportGenerator:
             'platoon_ratio_change_enabled': False,
             'long_wait_check_enabled': False,
             'measure_check_days': 3,
+            # Weeks whose weekdays the measure trends leave out and in which they tell nothing, as (first, last) month-day.
+            # They are no holidays: reports go out on them. On since 2026-12-29 (user); () for none.
+            'holiday_weeks': measure_inputs.HOLIDAY_WEEKS,
             # Timing Insights: off until approved.
             timing_insights.CONFIG_SWITCH: False,
             timing_insights.ROWS_CONFIG: 3,
-            # Timing Insights' Cycle Longer than Demand and Poor Progression, each its own switch: off until reviewed.
-            **{switch: False for switch in timing_insights.CHECK_SWITCHES.values()},
+            # Timing Insights' Maxing Out at Night, Cycle Longer than Demand (on) and Poor Progression, each its own switch.
+            **timing_insights.CHECK_DEFAULTS,
+            timing_insights.CAPACITY_CYCLE_CONFIG: True,       # on since 2026-12-10 (user)
+            # Judge each signal on its last six weekdays with data, not the last six weekdays. On since 2026-12-29 (user).
+            timing_insights.DAYS_CONFIG: True,
             # Checks on the raw controller events (controller_events). Off until approved.
             'flash_verification_enabled': True,
             coordination_holding.CONFIG_SWITCH: True,
+            # Coordination holding: name a walk that runs past its split nearly every cycle as the cause (see
+            # coordination_holding.WALK_EVERY_CYCLE_SHARE). On since 2026-12-10 (user).
+            'coordination_walk_every_cycle_enabled': True,
             # Checks on controller events (controller_event_checks): manual control, interval advance, stop time, power
-            # failures, preempt max presence, TSP. Off until approved.
+            # failures, TSP. Off until approved.
             **{switch: False for switch in controller_event_checks.CHECKS},
             'report_title': 'Signal Health Report',
             'all_regions_label': 'All Regions',
@@ -1048,6 +1146,7 @@ class ReportGenerator:
         atspm_ped_inputs: Optional[pd.DataFrame] = None,
         detector_usual_counts: Optional[TableLike] = None,
         dead_detector_inputs: Optional[dict] = None,
+        weekend_history: Optional[dict] = None,
         expected_data_end=None,
         split_failures: Optional[TableLike] = None,
         arrival_on_green: Optional[TableLike] = None,
@@ -1167,6 +1266,11 @@ class ReportGenerator:
                 counts (a detector dead for weeks is judged against the weeks before it
                 died), at least for the signals with a detector silent since before the
                 health window.
+            weekend_history: For weekend_history_days: 'terminations', 'has_data',
+                'pedestrian' and 'phase_wait' as above, of the weekend days and holidays
+                before those inputs' first day (weekend_history_days before the health
+                window), at least for the signals with a finding. Without it a weekend
+                fault is compared with the weekend days the inputs hold.
             split_failures, arrival_on_green, platoon_ratio, approach_delay: atspm's
                 per-phase measures in 15-minute bins, each optional; a check or chart that
                 needs one is left out without it. A DuckDB relation is filtered to the
@@ -1243,6 +1347,8 @@ class ReportGenerator:
                 - 'preempt_cascade_links': pd.DataFrame - cascade patterns learned this run
                 - 'overruled_preempt_alerts': pd.DataFrame - frequency alerts the cascade review dropped
                 - 'alarms': pd.DataFrame - controller alarms listed this run
+                - 'power_outages': pd.DataFrame - signals of a region that started up together on the report day
+                  (Region, Start, End, DeviceIds, Signals)
                 - 'data_stopped_at': pd.Timestamp or None - when the data stopped for the whole network, if it did
                 - 'signal_focus': Dict[str, pd.DataFrame] - report (region or 'All Regions') -> its Signal Focus rows
                 - 'signal_problems': pd.DataFrame - every signal's problems, one row per area (signal_focus.PROBLEM_COLUMNS:
@@ -1252,7 +1358,8 @@ class ReportGenerator:
                 - 'hourly_data': Dict[str, pd.DataFrame] - intermediate hourly aggregates
                     Keys: 'maxout_hourly', and with has_data 'missing_hourly' (DeviceId, TimeStamp,
                     MissingData: the share of each hour's 15-minute records missing over the last 7 days) and 'outage_hourly'
-                    (the same per Region over every day), which the missing data and system outage tables and charts show
+                    (the same per Region over every day), which the system outage table shows, and 'missing_hourly_own'
+                    ('missing_hourly' without the hours the region was out), which the missing data tables and charts show
         """
         # Validate required input
         if _is_empty(signals):
@@ -1448,6 +1555,13 @@ class ReportGenerator:
             # What the report shows of them, hour by hour: where in time the data went missing. The alerts stay daily.
             hourly_data['missing_hourly'] = missing_data_by_hour(has_data, data_stopped_at)
             hourly_data['outage_hourly'] = region_missing_by_hour(has_data, signals, data_stopped_at)
+            # The missing data tables and charts show the signal's own hours; the other charts leave every hour without data blank.
+            hourly_data['missing_hourly_own'] = hourly_data['missing_hourly']
+            if self.config['missing_data_leave_out_outage_hours']:
+                hourly_data['missing_hourly_own'] = own_missing_hours(
+                    hourly_data['missing_hourly'], hourly_data['outage_hourly'], signals)
+                new_alerts['missing_data'] = without_outage_only(
+                    new_alerts['missing_data'], hourly_data['missing_hourly'], hourly_data['missing_hourly_own'])
         else:
             new_alerts['missing_data'] = pd.DataFrame()
             new_alerts['system_outages'] = pd.DataFrame()
@@ -1510,11 +1624,16 @@ class ReportGenerator:
         # never suppressed against past alerts. The section is self-clearing
         # because a pair is only listed when it alarmed again on the report day.
         log_message("Processing controller alarms...", 1, verbosity)
-        daily_alarms = summarize_daily_alarms(timeline)
+        alarms_until = pd.Timestamp(as_of) if today_so_far else (
+            report_day + pd.Timedelta(days=1) if report_day is not None else None)
+        daily_alarms = summarize_daily_alarms(
+            timeline, self.config['manual_flash_min_seconds'], self.config['cycle_fault_gap_seconds'],
+            until=alarms_until, reported=_reported_days(has_data))
         updated_alarm_history = update_alarm_history(
             daily_alarms,
             alarm_history if alarm_history is not None else pd.DataFrame(),
             verbosity=verbosity,
+            recomputed=alarm_rows(timeline)['StartTime'].dt.normalize().unique(),
         )
         alarm_alerts = build_alarm_alerts(updated_alarm_history, report_date=report_day)
         # The checks on the raw events judge the report day only; the flash state after it (up to as_of) only tells Today.
@@ -1529,10 +1648,19 @@ class ReportGenerator:
         if self.config['flash_verification_enabled']:
             verdicts = flash_verdicts(controller_events, events_day, as_of) if events_day is not None else None
             alarm_alerts = verify_flash_alarms(alarm_alerts, verdicts)
+        alarm_alerts = with_flash_time(alarm_alerts, daily_alarms)
+        outages, start_ups = power_outages(
+            timeline, None if _is_empty(controller_events) else controller_events, signals, report_day,
+            self.config['power_outage_signals'], self.config['power_outage_seconds'])
+        alarm_alerts = without_outage_start_ups(alarm_alerts, start_ups)
+        if not self.config['alarm_flash_time_enabled']:
+            alarm_alerts = alarm_alerts.drop(columns=['FlashSeconds', 'StillInFlash'], errors='ignore')
         holding_findings = None
         if self.config[coordination_holding.CONFIG_SWITCH]:
             log_message("Checking coordination holding...", 1, verbosity)
-            holding_findings = (coordination_holding.holding_findings(controller_events, events_day) if events_day is not None
+            holding_findings = (coordination_holding.holding_findings(
+                controller_events, events_day, walk_every_cycle=self.config['coordination_walk_every_cycle_enabled'])
+                if events_day is not None
                                 else pd.DataFrame(columns=coordination_holding.COLUMNS))
         event_findings = None
         if event_checks:
@@ -1600,6 +1728,12 @@ class ReportGenerator:
             if not bus_alerts.empty:
                 bus_alerts['ChartSeries'] = [[[d, int(p)]] for d, p in zip(bus_alerts['DeviceId'], bus_alerts['Preempt'])]
                 preempt_alerts = pd.concat([df for df in (preempt_alerts, bus_alerts) if not df.empty], ignore_index=True)
+        if self.config['preempt_timed_out_enabled'] and report_day is not None:
+            timed_out = build_timed_out_alerts(self.preempt_events, report_day)
+            if self.config['preempt_track_green_enabled']:
+                timed_out = add_track_greens(timed_out, self.preempt_events, timeline_latest, report_day)
+            if not timed_out.empty:
+                preempt_alerts = pd.concat([df for df in (preempt_alerts, timed_out) if not df.empty], ignore_index=True)
         preempt_alerts = _preempt_alert_classes(preempt_alerts, rail_numbers)
         if today_so_far and not preempt_alerts.empty and 'Direction' in preempt_alerts:
             preempt_alerts = preempt_alerts[preempt_alerts['Direction'].isin(TODAY_SO_FAR_PREEMPTS)]
@@ -1615,17 +1749,20 @@ class ReportGenerator:
         # Coordination: clocks off against nearby signals (from the preempt calls above) and plans set wrong against
         # the signal's group (from coordination_agg history), each behind its own switch.
         new_alerts[COORDINATION] = pd.DataFrame()
+        coordination_pairs = None          # the signal pairs the plan check learns (Cycle Longer than Demand reads them)
         plan_check = self.config['coordination_plan_check_enabled'] and not _is_empty(coordination_agg)
         clock_check = self.config['coordination_clock_check_enabled']
         if report_day is not None and (plan_check or clock_check):
             log_message("Processing coordination plans and clocks...", 1, verbosity)
-            new_alerts[COORDINATION] = build_coordination_alerts(
+            coordination = build_coordination_alerts(
                 signals, report_day,
                 coordination=coordination_agg if plan_check else None,
                 preempt_calls=updated_preempt_calls if clock_check else None,
                 plan_check=plan_check, clock_check=clock_check, verbosity=verbosity,
                 by_position=self.config['coordination_position_check_enabled'],
-            )['alerts']
+            )
+            new_alerts[COORDINATION] = coordination['alerts']
+            coordination_pairs = coordination.get('pairs') if plan_check else None
 
         # The atspm-detector health check judged each detector and ped button before
         # it got here; this adds its minutes to the running totals, picks the ones
@@ -1643,7 +1780,9 @@ class ReportGenerator:
             carried = carried_dead_detectors(past_alerts.get(ATSPM_DETECTOR_HEALTH), atspm_detector_status, atspm_info,
                                              dead_detector_inputs['terminations'], dead_detector_inputs['has_data'],
                                              dead_detector_inputs['last_counts'], report_day,
-                                             need_alert=not self.config['carry_unalerted_dead_detectors'])
+                                             need_alert=not self.config['carry_unalerted_dead_detectors'],
+                                             holidays_as_weekends=self.config['holidays_compared_with_weekends'],
+                                             skip_lane_closures=self.config['carry_skips_lane_closures'])
             log_message(f"Carrying {len(carried)} dead detectors whose phase runs to its limit or is not served", 1, verbosity)
             if not carried.empty:
                 atspm_detector_findings = pd.concat([_to_pandas(atspm_detector_findings), carried[ATSPM_FINDING_COLUMNS]],
@@ -1690,9 +1829,23 @@ class ReportGenerator:
                     pedestrian=pedestrian, ped_inputs=_to_pandas(atspm_ped_inputs), usual_counts=usual,
                     coordination=coordination_agg, approach_delay=approach_delay, arrival_on_green=arrival_on_green,
                     measure_faults=measure_faults,
+                    weekend_history=weekend_history, weekend_history_days=self.config['weekend_history_days'],
+                    holidays_as_weekends=self.config['holidays_compared_with_weekends'],
+                    false_calls=false_call_days(updated_atspm_minutes, atspm_info)
+                    if self.config['usual_greens_without_false_calls'] else None,
                 )
                 atspm_alerts = attach_triage(atspm_alerts, carry_tiers(triage_rows, carried))
                 silent_phases = silent_ped_phases(pedestrian, terminations, has_data, atspm_alerts['Date'].max())
+            # Faults with one cause told once: over an area, a region's advance zones, a whole signal.
+            if not atspm_alerts.empty:
+                health_findings = atspm_findings_frame(_to_pandas(atspm_detector_findings))
+                if self.config['area_event_line_enabled']:
+                    atspm_alerts = fold_area_events(atspm_alerts, health_findings, signals)
+                if self.config['region_rain_line_enabled']:
+                    atspm_alerts = fold_region_drops(atspm_alerts, _to_pandas(detector_counts), _to_pandas(detector_usual_counts),
+                                                     atspm_info, signals)
+                if self.config['signal_event_row_enabled']:
+                    atspm_alerts = mark_signal_events(atspm_alerts, health_findings, atspm_info)
             new_alerts[ATSPM_DETECTOR_HEALTH] = atspm_alerts
             log_message(
                 f"Processed atspm-detector health. Shape: {new_alerts[ATSPM_DETECTOR_HEALTH].shape}",
@@ -1711,11 +1864,13 @@ class ReportGenerator:
             check_from = atspm_report_window(report_day, past_alerts.get(ATSPM_DETECTOR_HEALTH),
                                              self.config['measure_check_days'])[0]
             check_days = (pd.Timestamp(report_day).normalize() - check_from).days + 1
+            weeks = self.config['holiday_weeks']
+            still_on = self.config['measure_changes_still_on'] and not today_so_far
             if self.config['delay_rise_check_enabled'] and approach_delay is not None and arrival_on_green is not None:
                 log_message("Checking for sudden rises in delay per vehicle...", 1, verbosity)
                 new_alerts[DELAY_RISE] = delay_rise_alerts(approach_delay, arrival_on_green, report_day, measure_faults,
                                                            platoon_ratio, devices=measure_devices,
-                                                           coordination=coordination_agg, check_days=check_days)
+                                                           coordination=coordination_agg, check_days=check_days, weeks=weeks)
             for alert_type, switch, table in ((SPLIT_FAIL_TREND, 'split_failure_trend_enabled', split_failures),
                                               (PLATOON_TREND, 'platoon_ratio_trend_enabled', platoon_ratio)):
                 if self.config[switch] and table is not None:
@@ -1724,20 +1879,20 @@ class ReportGenerator:
                                                           history_days=self.config['historical_window_days'],
                                                           recency_days=self.config['alert_recency_days'],
                                                           devices=measure_devices, check_days=check_days,
-                                                          coordination=coordination_agg)
+                                                          coordination=coordination_agg, weeks=weeks)
             if self.config['split_failure_change_enabled'] and split_failures is not None:
                 log_message("Checking for lasting rises in split failures...", 1, verbosity)
                 new_alerts[SPLIT_FAIL_CHANGE] = split_failure_change_alerts(split_failures, report_day, measure_faults,
-                                                                            devices=measure_devices, check_days=check_days, still_on=self.config['measure_changes_still_on'] and not today_so_far)
+                                                                            devices=measure_devices, check_days=check_days, still_on=still_on, weeks=weeks)
             if self.config['delay_change_enabled'] and approach_delay is not None and arrival_on_green is not None:
                 log_message("Checking for lasting rises in delay per vehicle...", 1, verbosity)
                 new_alerts[DELAY_CHANGE] = delay_change_alerts(approach_delay, arrival_on_green, report_day, measure_faults,
-                                                               devices=measure_devices, check_days=check_days, still_on=self.config['measure_changes_still_on'] and not today_so_far)
+                                                               devices=measure_devices, check_days=check_days, still_on=still_on, weeks=weeks)
             if self.config['platoon_ratio_change_enabled'] and platoon_ratio is not None:
                 log_message("Checking for lasting falls in platoon ratio...", 1, verbosity)
                 new_alerts[PLATOON_CHANGE] = platoon_change_alerts(platoon_ratio, report_day, measure_faults,
                                                                    coordination=coordination_agg, devices=measure_devices,
-                                                                   check_days=check_days, still_on=self.config['measure_changes_still_on'] and not today_so_far)
+                                                                   check_days=check_days, still_on=still_on, weeks=weeks)
             if self.config['long_wait_check_enabled'] and not _is_empty(phase_wait):
                 log_message("Checking for long waits...", 1, verbosity)
                 new_alerts[LONG_WAIT] = long_wait_alerts(phase_wait, report_day, devices=measure_devices, check_days=check_days)
@@ -1749,11 +1904,29 @@ class ReportGenerator:
                     trim_findings_to_stop(_to_pandas(atspm_detector_findings), data_stopped_at)
                     if atspm_detector_findings is not None else None,
                     atspm_info, timeline, atspm_detector_minutes, zones_of=measure_inputs.WITH_COUNT_ZONES)
-                new_alerts[timing_insights.ALERT_TYPE] = timing_insights.build_insight_alerts(
+                # Cycle Longer than Demand leaves out a corridor with a signal at Max Capacity, so it needs that check
+                cycle_check = timing_insights.CYCLE_LONG in insight_checks
+                insights = timing_insights.build_insight_alerts(
                     split_failures, terminations, report_day, signals=signals, pedestrian=pedestrian,
                     coordination_agg=coordination_agg, actuations=actuations, detectors=atspm_info,
-                    faults=insight_faults, verbosity=verbosity, phase_wait=phase_wait, platoon_ratio=platoon_ratio,
-                    checks=insight_checks)
+                    faults=insight_faults, verbosity=verbosity, platoon_ratio=platoon_ratio,
+                    checks=tuple(insight_checks) + ((timing_insights.CAPACITY,) if cycle_check else ()),
+                    capacity_cycle=self.config[timing_insights.CAPACITY_CYCLE_CONFIG],
+                    days_with_data=self.config[timing_insights.DAYS_CONFIG])
+                at_capacity = set(insights.loc[insights['Check'] == timing_insights.CAPACITY, 'DeviceId'].astype(str))
+                new_alerts[timing_insights.ALERT_TYPE] = insights[insights['Check'].isin(insight_checks)].reset_index(drop=True)
+                if cycle_check:
+                    log_message("Checking cycle length against demand...", 1, verbosity)
+                    corridors = cycle_demand.build_cycle_alerts(
+                        split_failures, terminations, coordination_agg, report_day, signals, pedestrian=pedestrian,
+                        actuations=actuations, detectors=atspm_info, faults=insight_faults,
+                        timings=cycle_demand.event_timings(
+                            timeline_latest, None if _is_empty(controller_events) else controller_events, report_day),
+                        pairs=coordination_pairs, at_capacity=at_capacity, verbosity=verbosity,
+                        days_with_data=self.config[timing_insights.DAYS_CONFIG])
+                    new_alerts[timing_insights.ALERT_TYPE] = pd.concat(
+                        [df for df in (new_alerts[timing_insights.ALERT_TYPE], corridors) if not df.empty]
+                        or [new_alerts[timing_insights.ALERT_TYPE]], ignore_index=True)
 
         # The overlap dual indication and signal conflict checks read the report
         # day's clean indications, which are built once for all of them. The dual
@@ -1799,6 +1972,8 @@ class ReportGenerator:
             for name, (_, to_alerts) in conflict_checks.items():
                 new_alerts[name] = to_alerts(results.get(name, pd.DataFrame()))
                 log_message(f'Processed {name}. Shape: {new_alerts[name].shape}', 1, verbosity)
+            new_alerts['overlap_dual_indications'] = note_logging_errors(
+                new_alerts['overlap_dual_indications'], signals, self.config)
 
         # Filter new alerts to only recent ones (alert_flagging_days)
         log_message(f"Filtering newly generated alerts to the last {self.config['alert_flagging_days']} days...", 1, verbosity)
@@ -1836,13 +2011,14 @@ class ReportGenerator:
                     final_alerts[alert_type] = recent_new_alerts.get(alert_type, pd.DataFrame())
                 elif alert_type == ATSPM_DETECTOR_HEALTH and not recent_new_alerts.get(
                         alert_type, pd.DataFrame()).empty:
-                    # Lane closures are information, listed every run (the window
-                    # already keeps a closure an earlier report showed out); only
+                    # Lane closures and area events are information, listed every run (the
+                    # window already keeps one an earlier report showed out); only
                     # faults, timing plans and ped set-up issues go through suppression.
                     frame = recent_new_alerts[alert_type]
-                    closures = frame[frame['Issue'] == 'lane_closure']
+                    every_run = frame['Issue'].isin(('lane_closure', ATSPM_AREA_EVENT))
+                    closures = frame[every_run]
                     kept, suppressed_alerts[alert_type] = self._suppress_alerts(
-                        frame[frame['Issue'] != 'lane_closure'],
+                        frame[~every_run],
                         past_alerts.get(alert_type, pd.DataFrame()),
                         self.config['alert_suppression_days'],
                         ALERT_CONFIG[alert_type]['id_cols'],
@@ -1960,6 +2136,7 @@ class ReportGenerator:
                 'preempt_cascade_links': preempt_cascade_links,
                 'overruled_preempt_alerts': overruled_preempt_alerts,
                 'alarms': alarm_alerts,
+                'power_outages': outages,
                 'signal_focus': signal_focus,
                 'signal_problems': problems,
                 'data_stopped_at': data_stopped_at,
@@ -1991,7 +2168,7 @@ class ReportGenerator:
 
         phase_figures = create_device_plots(final_alerts['maxout'], signals, num_figures,
                                            hourly_data.get('maxout_hourly', pd.DataFrame()), exclude=focus_hidden)
-        missing_hourly = hourly_data.get('missing_hourly')
+        missing_hourly = hourly_data.get('missing_hourly_own')
         missing_data_figures = create_device_plots(final_alerts['missing_data'], signals, num_figures, missing_hourly, exclude=focus_hidden)
 
         # Ongoing issues get their own charts, drawn the same way and capped the same.
@@ -2205,6 +2382,7 @@ class ReportGenerator:
             joke_index=self.config['joke_index'],
             custom_logo_path=self.config['custom_logo_path'],
             alarms_df=alarm_alerts,
+            power_outages_df=outages,
             preempt_alerts_df=final_alerts['preempts'],
             atspm_detector_health_df=final_alerts[ATSPM_DETECTOR_HEALTH],
             atspm_detector_hourly=atspm_detector_hourly,
@@ -2314,6 +2492,7 @@ class ReportGenerator:
             'preempt_cascade_links': preempt_cascade_links,
             'overruled_preempt_alerts': overruled_preempt_alerts,
             'alarms': alarm_alerts,
+            'power_outages': outages,
             'signal_focus': signal_focus,
             'signal_problems': problems,
             'data_stopped_at': data_stopped_at,

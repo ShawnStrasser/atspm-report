@@ -69,3 +69,23 @@ def test_system_outage_gives_its_hours():
     assert total == 1 and list(table.columns) == ['Dates', 'Regions', 'When', 'Hours Out']
     assert table.iloc[0]['When'] == 'Tue 11/3 06:00-16:00' and table.iloc[0]['Hours Out'] == 10
     assert 'Missing Data %' in prepare_system_outages_table(days)[0].columns
+
+
+def test_hours_the_region_was_out_are_not_the_signals_own():
+    from atspm_report.data_processing import own_missing_hours, without_outage_only
+    signals = pd.DataFrame({'DeviceId': list('ABCD'), 'Name': ['Alpha', 'Bravo', 'Charlie', 'Delta'], 'Region': 'Region 1'})
+    # 05:00-07:00 is missing at all four; A lost 10:00-11:00 by itself.
+    has_data = pd.concat([bins(d, '2026-11-03', '2026-11-04') for d in signals['DeviceId']])
+    hour = has_data['TimeStamp'].dt.hour
+    has_data = has_data[~hour.isin([5, 6]) & ~((has_data['DeviceId'] == 'A') & (hour == 10))]
+    hourly = missing_data_by_hour(has_data)
+    own = own_missing_hours(hourly, region_missing_by_hour(has_data, signals), signals)
+    alerts = pd.DataFrame({'DeviceId': ['A', 'B'], 'Date': pd.Timestamp('2026-11-03'), 'MissingData': [0.125, 0.083], 'Alert': 1})
+    kept = without_outage_only(alerts, hourly, own)
+    assert kept['DeviceId'].tolist() == ['A']               # B had only the region's hours
+    table, _ = prepare_missing_data_alerts_table(kept, signals, hourly=own)
+    assert table[['When Missing', 'Hours Missing']].iloc[0].tolist() == ['Tue 11/3 10:00-11:00', '1']
+    # One of four signals out (25 %) is no outage of the region.
+    alone = has_data[(has_data['DeviceId'] != 'B') | (has_data['TimeStamp'].dt.hour != 12)]
+    own = own_missing_hours(missing_data_by_hour(alone), region_missing_by_hour(alone, signals), signals)
+    assert own.loc[own['DeviceId'] == 'B', 'MissingData'].sum() == 1.0

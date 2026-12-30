@@ -9,12 +9,15 @@ no longer served is a fault still going on (user, 2026-12-10), so it gets a find
 - it alerted as a fault on or after the day of its last count, before the report day: the alert for this death. With
   carry_unalerted_dead_detectors (need_alert=False) one that never did is carried too, if it counted MIN_DAILY_COUNTS or
   more on an average day it counted: one that dies between two reports' windows is never judged (2B552, 2026-11-13);
+- it has not been told as a lane closure around or since its last count: a detector quiet since its lane closed is not a dead
+  one (01001, 2026-12-22 to 12/24). A closure it counted after, more than a health window later, is over;
 - on the report day its phase either ran to max out or force off on MAX_RECALL_SHARE or more of its greens, against at most
   NORMAL_SHARE_LIMIT on its normal days, or got LOST_RATIO or less of its normal greens.
 
 Normal days: the NORMAL_DAYS days before the day of the detector's last count (what the phase did just before, not
 during an older fault: 2B356 Ph6 ran to its limit until 11/9, its detectors died 11/28), the same day type as the report
-day when MIN_NORMAL_DAYS of them have the report day's clock bins (MIN_NORMAL_COVER), else any day type. Without
+day when MIN_NORMAL_DAYS of them have the report day's clock bins (MIN_NORMAL_COVER), else any day type. The greens
+of a holiday or the day before are compared with weekend days and holidays only, or not at all (see detector_triage). Without
 MIN_NORMAL_DAYS normal days a detector is not carried: nothing shows that its death changed the phase.
 
 The finding is 'silent' (Confidence 1.0) from the last count to the signal's data end: its minutes go to the running
@@ -23,12 +26,15 @@ the detector triage, whose normal days fall inside so long a fault (carry_tiers)
 harm to other phases for one running to its limit (the time it holds is the others' wait).
 """
 
+import json
+
 import duckdb
 import pandas as pd
 
 from .atspm_detector_health import FAULT_ISSUE, FINDING_COLUMNS, VEHICLE
 from .detector_triage import KIND_ORDER, OTHER_PHASES, RANK_COLUMNS, SERVICE_LOST, TIER_ORDER
 from .duckdb_utils import TableLike, to_pandas
+from .measure_inputs import holidays
 
 MAX_RECALL_SHARE = 0.9
 NORMAL_SHARE_LIMIT = 0.5
@@ -40,6 +46,7 @@ MIN_NORMAL_COVER = 0.8
 MIN_DAY_BINS = 48
 MIN_DAILY_COUNTS = 20
 CARRY_COLUMNS = FINDING_COLUMNS + ['Phase', 'Tier', 'ImpactText']
+LANE_CLOSURE = 'lane_closure'
 LIMIT_MEASURES = ('MaxOut', 'ForceOff')
 GREEN_MEASURES = ('GapOut', 'MaxOut', 'ForceOff')
 
@@ -54,12 +61,13 @@ def _sql_in(values) -> str:
 
 def carried_dead_detectors(past_alerts: pd.DataFrame, judged: pd.DataFrame, info: pd.DataFrame, terminations: TableLike,
                            has_data: TableLike, last_counts: pd.DataFrame, report_day, window_days: int = 3,
-                           need_alert: bool = True) -> pd.DataFrame:
+                           need_alert: bool = True, holidays_as_weekends: bool = True,
+                           skip_lane_closures: bool = True) -> pd.DataFrame:
     """Findings for the dead detectors to carry (CARRY_COLUMNS: FINDING_COLUMNS, then Phase, Tier, ImpactText). `past_alerts`: the health check's alert history
     (DeviceId, DetectorType, Detector, Issue, Date); `judged`: atspm-detector's status table of this run; `info`:
     detector_info(); `last_counts`: DeviceId, Detector, LastCount (end of the last 15-minute bin with a count) and
     DailyCount (average count of the days it counted; read only with need_alert=False, which also carries detectors
-    that never alerted)."""
+    that never alerted). `skip_lane_closures`: leave out a detector told as a lane closure with no count since."""
     empty = pd.DataFrame(columns=CARRY_COLUMNS)
     no_past = past_alerts is None or past_alerts.empty
     if (no_past and need_alert) or info is None or info.empty:
@@ -71,7 +79,12 @@ def carried_dead_detectors(past_alerts: pd.DataFrame, judged: pd.DataFrame, info
     past = pd.DataFrame(columns=keys + ['Issue', 'Date']) if no_past else past_alerts.copy()
     past['Date'] = pd.to_datetime(past['Date']).dt.normalize()
     kind = past['DetectorType'] if 'DetectorType' in past else VEHICLE
-    past = past[(kind == VEHICLE) & (past['Issue'] == FAULT_ISSUE) & (past['Date'] < day)]
+    past = past[(kind == VEHICLE) & (past['Date'] < day)]
+    # The latest closure, whatever was told after it: with no count since, a later fault row is what the closure left behind.
+    closed = past[past['Issue'] == LANE_CLOSURE]
+    closed = (closed[keys].astype({'DeviceId': str}).astype({'Detector': int}).assign(Closed=closed['Date'].values)
+              .groupby(keys, as_index=False)['Closed'].max())
+    past = past[past['Issue'] == FAULT_ISSUE]
     alerted = (past[keys].astype({'DeviceId': str}).astype({'Detector': int}).assign(Alerted=past['Date'].values)
                .groupby(keys, as_index=False)['Alerted'].max())
     last = last_counts[keys + ['LastCount'] + ([] if need_alert else ['DailyCount'])].astype({'DeviceId': str}).astype({'Detector': int})
@@ -82,6 +95,10 @@ def carried_dead_detectors(past_alerts: pd.DataFrame, judged: pd.DataFrame, info
     candidates = candidates.merge(
         info[['DeviceId', 'Detector', 'Phase', 'Function']].astype({'DeviceId': str}), on=keys)
     candidates['LastDay'] = pd.to_datetime(candidates['LastCount']).dt.normalize()
+    if skip_lane_closures and not closed.empty:
+        candidates = candidates.merge(closed, on=keys, how='left')
+        in_closure = candidates['Closed'] >= candidates['LastDay'] - pd.Timedelta(days=window_days)
+        candidates = candidates[~in_closure].drop(columns='Closed')
     told = candidates['Alerted'] >= candidates['LastDay']
     if not need_alert:
         told |= candidates['DailyCount'] >= MIN_DAILY_COUNTS
@@ -96,7 +113,12 @@ def carried_dead_detectors(past_alerts: pd.DataFrame, judged: pd.DataFrame, info
         con.register('cand', candidates)
         con.register('term_in', to_pandas(terminations))
         con.register('has_in', to_pandas(has_data))
+        days_off = set(holidays(candidates['LastDay'].min() - pd.Timedelta(days=NORMAL_DAYS), day + pd.Timedelta(days=1))
+                       if holidays_as_weekends else ())
+        holiday = bool({day.date(), (day + pd.Timedelta(days=1)).date()} & days_off) and day.isoweekday() < 6
         weekend = day.isoweekday() >= 6
+        # alike: the days a holiday's greens are compared with.
+        like = f"(isodow(hd.d) >= 6 OR CAST(hd.d AS VARCHAR) IN {_sql_in(sorted(days_off))})" if holiday else 'FALSE'
         rows = con.execute(f"""
           WITH devs AS (SELECT DISTINCT DeviceId FROM cand),
           bins AS (SELECT DISTINCT CAST(DeviceId AS VARCHAR) AS DeviceId, CAST(TimeStamp AS TIME) AS clock
@@ -116,7 +138,7 @@ def carried_dead_detectors(past_alerts: pd.DataFrame, judged: pd.DataFrame, info
           hd AS (SELECT b.DeviceId, CAST(h.TimeStamp AS DATE) AS d, count(*) AS cover FROM has_in h
                  JOIN bins b ON b.DeviceId = CAST(h.DeviceId AS VARCHAR) AND b.clock = CAST(h.TimeStamp AS TIME)
                  GROUP BY ALL),
-          nd AS (SELECT cp.DeviceId, cp.Phase, hd.d, (isodow(hd.d) >= 6) = {weekend} AS same,
+          nd AS (SELECT cp.DeviceId, cp.Phase, hd.d, (isodow(hd.d) >= 6) = {weekend} AS same, {like} AS alike,
                         coalesce(sum(tb.greens), 0) AS greens, coalesce(sum(tb.limits), 0) AS limits
                  FROM cp JOIN hd ON hd.DeviceId = cp.DeviceId AND hd.d < cp.LastDay
                    AND hd.d >= cp.LastDay - INTERVAL {NORMAL_DAYS} DAY
@@ -127,9 +149,11 @@ def carried_dead_detectors(past_alerts: pd.DataFrame, judged: pd.DataFrame, info
                    FROM nd GROUP BY ALL HAVING count(*) >= {MIN_NORMAL_DAYS}),
           normal AS (SELECT nd.DeviceId, nd.Phase, median(nd.greens) AS n_greens,
                             median(nd.limits / nullif(nd.greens, 0)) AS n_share
-                     FROM nd JOIN pick USING (DeviceId, Phase) WHERE pick.only_same IS NULL OR nd.same GROUP BY ALL)
-          SELECT today.DeviceId, today.Phase, nb.n AS bins, today.greens, today.limits, normal.n_greens, normal.n_share
-          FROM today JOIN nb USING (DeviceId) LEFT JOIN normal USING (DeviceId, Phase)""").df()
+                     FROM nd JOIN pick USING (DeviceId, Phase) WHERE pick.only_same IS NULL OR nd.same GROUP BY ALL),
+          quiet AS (SELECT DeviceId, Phase, median(greens) AS h_greens FROM nd WHERE alike GROUP BY ALL HAVING count(*) >= {MIN_NORMAL_DAYS})
+          SELECT today.DeviceId, today.Phase, nb.n AS bins, today.greens, today.limits, normal.n_greens, normal.n_share, quiet.h_greens
+          FROM today JOIN nb USING (DeviceId) LEFT JOIN normal USING (DeviceId, Phase) LEFT JOIN quiet USING (DeviceId, Phase)""").df()
+        rows['s_greens'] = rows['h_greens'] if holiday else rows['n_greens']
         ends = con.execute(f"""SELECT CAST(DeviceId AS VARCHAR) AS DeviceId, max(TimeStamp) + INTERVAL 15 MINUTE AS data_end
                                FROM has_in WHERE TimeStamp < TIMESTAMP '{day + pd.Timedelta(days=1)}'
                                  AND CAST(DeviceId AS VARCHAR) IN (SELECT DISTINCT DeviceId FROM cand) GROUP BY ALL""").df()
@@ -144,9 +168,9 @@ def carried_dead_detectors(past_alerts: pd.DataFrame, judged: pd.DataFrame, info
                 and row.n_share <= NORMAL_SHARE_LIMIT):
             found[(row.DeviceId, row.Phase)] = (OTHER_PHASES, f"Ph{row.Phase} ran to its max or force off on {row.limits:,.0f} "
                                                 f"of {row.greens:,.0f} greens {_day_words(day)} (usually {row.n_share:.0%})")
-        elif row.n_greens >= MIN_GREENS and row.greens <= LOST_RATIO * row.n_greens:
+        elif row.s_greens >= MIN_GREENS and row.greens <= LOST_RATIO * row.s_greens:
             found[(row.DeviceId, row.Phase)] = (SERVICE_LOST, f"Ph{row.Phase} got {row.greens:,.0f} greens {_day_words(day)} "
-                                                f"(usually {row.n_greens:,.0f})")
+                                                f"(usually {row.s_greens:,.0f})")
     if not found:
         return empty
     data_end = dict(zip(ends['DeviceId'], pd.to_datetime(ends['data_end'])))
@@ -176,7 +200,9 @@ def carry_tiers(ranked: pd.DataFrame, carried: pd.DataFrame) -> pd.DataFrame:
                                                                 ranked['Detector'].astype(int)))}
     added = []
     for row in carried.itertuples():
-        values = {'Tier': row.Tier, 'ImpactText': row.ImpactText, 'ImpactLines': [],
+        # The phase's greens or max outs, so Signal Focus draws them (user, 2026-12-23: 01001's 0 greens had no chart).
+        fact = {'text': row.ImpactText, 'chart': 'green' if row.Tier == SERVICE_LOST else 'max out', 'phases': [int(row.Phase)]}
+        values = {'Tier': row.Tier, 'ImpactText': row.ImpactText, 'ImpactLines': json.dumps([fact]),
                   'HurtPhases': str(int(row.Phase)) if row.Tier == SERVICE_LOST else None,
                   'Lost': float('nan'), 'ExtraVehHoursPerDay': float('nan'), 'HarmProbability': float('nan')}
         position = index.get((str(row.DeviceId), row.DetectorType, int(row.Detector)))

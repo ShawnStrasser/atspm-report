@@ -581,3 +581,37 @@ def test_platoon_ratio_change_waits_for_a_week_before_from_11_16():
     pr = platoon_step(step_day='2026-11-19', start='2026-11-02', end='2026-11-28')
     coordinated = coordination('2026-11-02', 27)
     assert mc.platoon_change_alerts(pr, '2026-11-28', coordination=coordinated).empty
+
+
+def test_the_holiday_weeks_are_left_out_of_the_trends_but_are_no_holidays():
+    # Reports go out on 12/22: a run asks holidays(), which does not know the holiday weeks.
+    assert mi.holidays('2026-12-21', '2027-01-03') == [pd.Timestamp('2026-12-25').date(), pd.Timestamp('2027-01-01').date()]
+    out = [f'{day:%m-%d}' for day in mi.days_left_out('2026-12-18', '2027-01-05')]
+    assert out == ['12-21', '12-22', '12-23', '12-24', '12-25', '12-28', '12-29', '12-30', '12-31', '01-01']
+    assert mi.in_holiday_weeks('2027-01-03') and not mi.in_holiday_weeks('2027-01-04') and not mi.in_holiday_weeks('2026-12-20')
+    assert mi.days_left_out('2026-12-18', '2027-01-05', ()) == mi.holidays('2026-12-18', '2027-01-05')
+
+
+def test_no_new_trend_in_the_holiday_weeks_and_their_weekdays_are_no_baseline():
+    rise = split_table(end='2026-12-22', last_days=5)
+    assert mc.trend_alerts(mc.SPLIT_FAIL_TREND, rise, '2026-12-22').empty
+    assert len(mc.trend_alerts(mc.SPLIT_FAIL_TREND, rise, '2026-12-22', weeks=())) == 1
+    # A lasting change of 12/14 would be told on 12/23.
+    step = split_table(end='2026-12-23', days=30, last_days=10)
+    assert mc.split_failure_change_alerts(step, '2026-12-23').empty
+    assert len(mc.split_failure_change_alerts(step, '2026-12-23', weeks=())) == 1
+    # Light traffic 12/21 to 1/3 does not make the week after look like a rise.
+    january = split_table(end='2027-01-06', days=30, usual=0.05, last=0.30, last_days=3)
+    assert mc.trend_alerts(mc.SPLIT_FAIL_TREND, january, '2027-01-06', history_days=17).empty
+    assert len(mc.trend_alerts(mc.SPLIT_FAIL_TREND, january, '2027-01-06', history_days=17, weeks=())) == 1
+
+
+def test_a_tie_between_plans_is_broken_the_same_way_every_time():
+    """An hour half in one plan and half free: which plan won changed from run to run, and with it the coordinated hours."""
+    n = 4000
+    hours = pd.DataFrame({'DeviceId': [f'S{i}' for i in range(n) for _ in range(4)],
+                          'TimeStamp': [pd.Timestamp('2026-12-01 08:00') + pd.Timedelta(minutes=15 * k) for _ in range(n) for k in range(4)],
+                          'Pattern': [3, 254, 254, 3] * n, 'CycleLength': [100, 0, 0, 100] * n})
+    found = {len(mc._coordinated_hours(hours.sample(frac=1, random_state=i), pd.Timestamp('2026-12-01'), pd.Timestamp('2026-12-02'), None))
+             for i in range(3)}
+    assert len(found) == 1 and found <= {0, n}

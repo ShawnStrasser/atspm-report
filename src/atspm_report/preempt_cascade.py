@@ -1,7 +1,7 @@
 """Preempt cascades and call durations.
 
 An emergency vehicle driving a corridor preempts one signal after another, and
-a train preempts every crossing on its line. Counted per signal, those calls
+a rail preemption runs at every crossing on its line. Counted per signal, those calls
 make neighbouring preempts rise and fall together, so a single quiet week on a
 fire route reads as two or three "stopped" preempts at once. This module keeps
 a record of every preempt call with its timestamp and uses the signals'
@@ -21,7 +21,7 @@ cascade break is raised when vehicles seen at the preempts on both sides of a
 signal stop calling the one between them, which catches a dead input even when
 its own daily count is too low for the frequency check. Durations get their own
 checks: a call held far longer than normal (stuck input) unless a neighbour was
-held at the same time (a stopped train, a long incident), and an input whose
+held at the same time (a rail line held, a long incident), and an input whose
 calls are mostly a second or two long (chatter).
 
 A missing call is only evidence while the signal was reporting. Given the
@@ -200,6 +200,15 @@ DIRECTION_CHATTER = 'Chatter'
 # Vehicles seen at the linked preempts on both sides, none of which called this one.
 DIRECTION_BREAK = 'Missed Vehicles'
 DIRECTION_LONG_HOLD = 'Long Hold'
+# The controller ended the preempt at its maximum presence time (event 110) while the call was still on, on at least
+# TIMED_OUT_MIN_DAYS of the last TIMED_OUT_RECENT_DAYS. Backtest of 2026-10-03 to 12-08 (ODOT, every report day): one
+# signal's two rail inputs, every day; at 2 days, two more inputs on 6 and 16 days. Off until reviewed.
+DIRECTION_TIMED_OUT = 'Timed Out'
+# What the report prints for a direction, where it is not the stored name.
+DIRECTION_LABELS = {DIRECTION_TIMED_OUT: 'Max Presence'}
+EVENT_MAX_PRESENCE = 110
+TIMED_OUT_RECENT_DAYS = 7
+TIMED_OUT_MIN_DAYS = 3
 
 # Preempts drawn on one alert's chart: the alert's own plus linked ones.
 CHART_MAX_SERIES = 5
@@ -500,6 +509,107 @@ def build_bus_preempt_alerts(
     return pd.DataFrame(rows, columns=cols)
 
 
+def direction_label(direction) -> str:
+    """The direction as the report prints it (DIRECTION_LABELS)."""
+    return DIRECTION_LABELS.get(direction, direction)
+
+
+def build_timed_out_alerts(events: Optional[pd.DataFrame], report_date, recent_days: int = TIMED_OUT_RECENT_DAYS,
+                           min_days: int = TIMED_OUT_MIN_DAYS) -> pd.DataFrame:
+    """Preempt inputs whose call terminated due to max presence (EVENT_MAX_PRESENCE) on min_days or more of the
+    recent_days up to report_date: DeviceId, Preempt, Direction DIRECTION_TIMED_OUT, Score (time-outs a day), Note, Date,
+    CutOffs ([call start, seconds into the call] of each, for the chart) and ChartSeries (the signal's timed-out inputs, drawn
+    on one chart).
+    events: raw preempt events (DeviceId, TimeStamp, EventId, Parameter); the call it ended is the input's last call on
+    (EVENT_CALL_ON) before it and the next call off (EVENT_CALL_OFF) after it. Class is left to the caller (rail by input)."""
+    cols = ['DeviceId', 'Preempt', 'Direction', 'Score', 'Note', 'TimedOut', 'CutOffs', 'ChartSeries', 'Date']
+    if events is None or events.empty or report_date is None:
+        return pd.DataFrame(columns=cols)
+    ev = events[events['EventId'].isin([EVENT_CALL_ON, EVENT_CALL_OFF, EVENT_MAX_PRESENCE])].copy()
+    ev['DeviceId'] = ev['DeviceId'].astype(str)
+    ev['TimeStamp'] = pd.to_datetime(ev['TimeStamp'])
+    ev['Preempt'] = pd.to_numeric(ev['Parameter'], errors='coerce')
+    ev = ev.dropna(subset=['Preempt']).astype({'Preempt': int})
+    start, end = _recent_window(report_date, recent_days)
+    hits = ev[(ev['EventId'] == EVENT_MAX_PRESENCE) & (ev['TimeStamp'] >= start) & (ev['TimeStamp'] < end)]
+    if hits.empty:
+        return pd.DataFrame(columns=cols)
+    days = hits.groupby(['DeviceId', 'Preempt'])['TimeStamp'].agg(lambda t: t.dt.normalize().nunique())
+    keep = days[days >= min_days]
+    rows = []
+    for device, preempt in keep.index:
+        mine = ev[(ev['DeviceId'] == device) & (ev['Preempt'] == preempt)].sort_values('TimeStamp', kind='stable')
+        ons = mine.loc[mine['EventId'] == EVENT_CALL_ON, 'TimeStamp']
+        offs = mine.loc[mine['EventId'] == EVENT_CALL_OFF, 'TimeStamp']
+        outs = hits.loc[(hits['DeviceId'] == device) & (hits['Preempt'] == preempt), 'TimeStamp'].sort_values()
+        into, held, cut_offs = [], [], []
+        for t in outs:
+            on, off = ons[ons <= t], offs[offs >= t]
+            if not on.empty:
+                into.append((t - on.iloc[-1]).total_seconds())
+                cut_offs.append([on.iloc[-1], into[-1]])
+                if not off.empty:
+                    held.append((off.iloc[0] - on.iloc[-1]).total_seconds())
+        note = f'Preempt call terminated due to max presence {len(outs)} times in {recent_days} days'
+        if into:
+            note += f', {np.median(into):.0f} s into ' + (f'a typical {np.median(held):.0f} s call' if held else 'the call')
+        rows.append({'DeviceId': device, 'Preempt': int(preempt), 'Direction': DIRECTION_TIMED_OUT,
+                     'Score': len(outs) / recent_days, 'Note': note + '.', 'TimedOut': len(outs), 'CutOffs': cut_offs,
+                     'ChartSeries': [[device, int(p)] for d, p in keep.index if d == device],
+                     'Date': pd.Timestamp(report_date).normalize()})
+    return pd.DataFrame(rows, columns=cols)
+
+
+def add_track_greens(alerts: pd.DataFrame, events: Optional[pd.DataFrame], timeline: Optional[pd.DataFrame], report_date) -> pd.DataFrame:
+    """The Timed Out alerts with "On 12/28 phase 8 turned green again 4 times with the preempt call still on." in their Note.
+
+    A call's track phases are the phases green for most of its track clearance: from track clearance begins (106) to the
+    first of dwell begins (107), max presence (110), exit (111, where given) and the call's end (104). Their green starts
+    after max presence and before the call's end are counted over the calls of the report day. An input without 106, as the
+    second input of a crossing, or whose track phases stayed red says nothing more.
+    timeline: the report day's intervals (EventClass 'Green', phase in EventValue)."""
+    if alerts.empty or events is None or timeline is None or timeline.empty or 'EndTime' not in timeline.columns:
+        return alerts
+    start = pd.Timestamp(report_date).normalize()
+    end = start + pd.Timedelta(days=1)
+    mine = alerts.loc[alerts['Direction'] == DIRECTION_TIMED_OUT, 'DeviceId'].astype(str).unique()
+    ev = events[events['DeviceId'].astype(str).isin(mine) & events['EventId'].isin([EVENT_CALL_OFF, 106, 107, EVENT_MAX_PRESENCE, 111])]
+    ev = ev.assign(DeviceId=ev['DeviceId'].astype(str), TimeStamp=pd.to_datetime(ev['TimeStamp']),
+                   Preempt=pd.to_numeric(ev['Parameter'], errors='coerce'))
+    ev = ev[(ev['TimeStamp'] >= start) & (ev['TimeStamp'] < end)].sort_values('TimeStamp', kind='stable')
+    greens = timeline[(timeline['EventClass'] == 'Green') & timeline['DeviceId'].astype(str).isin(mine)]
+    if ev.empty or greens.empty:
+        return alerts
+    greens = pd.DataFrame({'DeviceId': greens['DeviceId'].astype(str), 'Phase': pd.to_numeric(greens['EventValue'], errors='coerce'),
+                           'Start': pd.to_datetime(greens['StartTime']), 'End': pd.to_datetime(greens['EndTime']).fillna(end)})
+    greens = greens.dropna(subset=['Phase']).drop_duplicates(['DeviceId', 'Phase', 'Start'])
+    alerts = alerts.copy()
+    for row in alerts[alerts['Direction'] == DIRECTION_TIMED_OUT].itertuples():
+        device = str(row.DeviceId)
+        calls = ev[(ev['DeviceId'] == device) & (ev['Preempt'] == int(row.Preempt))]
+        green = greens[greens['DeviceId'] == device]
+        phases, again = set(), 0
+        for out in calls.loc[calls['EventId'] == EVENT_MAX_PRESENCE, 'TimeStamp']:
+            offs = calls.loc[(calls['EventId'] == EVENT_CALL_OFF) & (calls['TimeStamp'] >= out), 'TimeStamp']
+            before = calls[calls['TimeStamp'] < out]
+            begins = before.loc[before['EventId'] == 106, 'TimeStamp']
+            ended = before.loc[before['EventId'] == EVENT_CALL_OFF, 'TimeStamp']
+            if begins.empty or offs.empty or (not ended.empty and ended.iloc[-1] > begins.iloc[-1]):
+                continue
+            begin, off = begins.iloc[-1], offs.iloc[0]
+            clear_end = calls.loc[(calls['TimeStamp'] > begin) & (calls['EventId'] != 106), 'TimeStamp'].iloc[0]
+            on = (green['End'].clip(upper=clear_end) - green['Start'].clip(lower=begin)).dt.total_seconds()
+            track = set(green.loc[on > (clear_end - begin).total_seconds() / 2, 'Phase'].astype(int))
+            starts = green[green['Phase'].isin(track) & (green['Start'] > out) & (green['Start'] < off)]
+            phases |= set(starts['Phase'].astype(int))
+            again += len(starts)
+        if again:
+            named = 'phase ' + str(min(phases)) if len(phases) == 1 else 'phases ' + ' and '.join(map(str, sorted(phases)))
+            alerts.loc[row.Index, 'Note'] = (f"{row.Note} On {start.month}/{start.day} {named} turned green again {again} "
+                                             f"{'time' if again == 1 else 'times'} with the preempt call still on.")
+    return alerts
+
+
 def reporting_bins(has_data: Optional[pd.DataFrame]) -> Optional[pd.DataFrame]:
     """The bins each signal reported in (columns DeviceId, Bin), or None when unknown."""
     if has_data is None or has_data.empty:
@@ -684,7 +794,7 @@ def build_cascade_links(
     seen four times out of four is not taken as certain. Lift compares the
     followed count with what two independent preempts at those call rates would
     produce by chance inside the travel window. With ``rail_preempts`` a link
-    only joins two rail inputs or two emergency vehicle inputs: a train does not
+    only joins two rail inputs or two emergency vehicle inputs: a rail call does not
     cascade into a fire truck.
     """
     calls = _clean_calls(calls)
@@ -751,7 +861,7 @@ def review_preempt_alerts(
     Decrease: confirmed when linked neighbours sent enough vehicles that this
     preempt should have answered and it answered almost none; overruled when it
     answered any of them, or when the neighbours went just as quiet (the vehicle,
-    route or train stopped, not the detector).
+    route or rail line stopped, not the detector).
     Increase: overruled when the neighbours rose as well (real extra traffic);
     confirmed when they did not.
     """
@@ -989,7 +1099,7 @@ def build_preempt_duration_alerts(
     reporting_bins), since the end of the call may be what was lost. Long
     Hold: a rail call held that long while another rail
     preempt at the same signal served normal calls inside it. At a crossing
-    that is the advance or companion input staying on (a train parked on the
+    that is the advance or companion input staying on (rail cars parked on the
     approach or a siding) while the crossing itself works, so it is kept
     apart from Stuck On. Chatter: at least ``chatter_min_per_day`` calls a day
     shorter than ``chatter_max_seconds``, making up at least

@@ -14,9 +14,10 @@ import textwrap
 import re
 
 from .detector_triage import LOST_RATIO
+from .measure_inputs import holidays
 from .focus_overview import (BAND_COLOR, GREEN, LINE_COLOR, _centred, count_by_hour, day_label, day_time_ticks, measure, normal_range,
                              walk_share, went_words)
-from .preempt_cascade import BUS_INTERRUPTED, BUS_NORMAL, BUS_RAN_PREEMPT, DIRECTION_FALSE_CALLS, bus_calls_text, bus_marks
+from .preempt_cascade import BUS_INTERRUPTED, BUS_NORMAL, BUS_RAN_PREEMPT, DIRECTION_FALSE_CALLS, DIRECTION_TIMED_OUT, bus_calls_text, bus_marks
 
 warnings.filterwarnings('ignore', message='More than.*figures have been opened') # default is 20 and thats too low
 
@@ -913,6 +914,8 @@ def _problem_text(alert, lead_device, names) -> str:
     if alert.Direction in ('Increase', 'Decrease'):
         rates = f'{float(alert.BaselinePerDay):.1f} calls/day before, {float(alert.RecentPerDay):.1f} in the last 7 days'
         note = rates if not note or note.startswith('no linked') else f'{rates}; {note}'
+    if alert.Direction == DIRECTION_TIMED_OUT:
+        return f"{prefix}P{int(alert.Preempt)}: {note.split('. ')[0].replace('Preempt call ', '').rstrip('.')}"   # says its type itself; the table gives the rest
     return f'{prefix}P{int(alert.Preempt)} {alert.Direction}: {note}'.rstrip(': ')
 
 
@@ -992,6 +995,19 @@ def _draw_preempt_group(group, calls, history, names, report_day, recent_days,
         durations.append(c['Duration'])
         ax_dur.scatter(c['StartTime'], c['Duration'].clip(lower=0.1), s=10 if is_alert else 6, color=color,
                        alpha=0.8, edgecolors='none', zorder=4 if is_alert else 3)
+
+    # Timed Out: where in each call max presence terminated the preempt, joined to the call's length by a thin line.
+    cut_offs = [(pd.Timestamp(at), max(float(into), 0.1), str(a.DeviceId), int(a.Preempt)) for a in group['alerts']
+                if isinstance(getattr(a, 'CutOffs', None), (list, tuple, np.ndarray)) for at, into in a.CutOffs]
+    cut_offs = [c for c in cut_offs if start <= c[0] < end]
+    if cut_offs:
+        lengths = {(d, p, t): length for _, d, p, _, _, c in shown for t, length in zip(c['StartTime'], c['Duration'])}
+        for at, into, device, preempt in cut_offs:
+            if lengths.get((device, preempt, at), 0) > into:
+                ax_dur.plot([at, at], [into, lengths[(device, preempt, at)]], color='#bbbbbb', lw=0.8, zorder=2)
+        handles.append(ax_dur.scatter([c[0] for c in cut_offs], [c[1] for c in cut_offs], marker='x', s=20, color='black',
+                                      linewidths=1.1, zorder=5, label='terminated due to max presence (dot: call ends)'))
+        durations.append(pd.Series([c[1] for c in cut_offs]))
 
     ax_count.set_ylabel(count_label, fontsize=9.5)
     ax_count.set_ylim(bottom=0)
@@ -1245,6 +1261,12 @@ def _served_words(phase: int, greens: 'pd.Series', band: 'pd.DataFrame') -> str:
         return f"Phase {phase} got {spell}"
     lo, hi = int(round(band['lo'].sum())), int(round(band['hi'].sum()))
     low = got <= LOST_RATIO * (lo + hi) / 2
+    # The range is of ordinary weekdays or weekends: a holiday's few greens, or the day's before one, say nothing against it.
+    days = pd.DatetimeIndex(greens.index).normalize() if isinstance(greens.index, pd.DatetimeIndex) else pd.DatetimeIndex([])
+    if low and len(days):
+        off = {pd.Timestamp(day) for day in holidays(days.min(), days.max() + pd.Timedelta(days=1))}
+        if any(day.day_of_week < 5 and (day in off or day + pd.Timedelta(days=1) in off) for day in days.unique()):
+            return f"Phase {phase} got {spell}"
     return f"Phase {phase} {'stopped being served' if low and not got else 'was served less' if low else 'kept being served'} while closed: {spell}, usually {lo}-{hi}"
 
 

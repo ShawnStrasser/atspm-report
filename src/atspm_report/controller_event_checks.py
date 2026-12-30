@@ -15,8 +15,6 @@ known.
   in the day, one lasting POWER_LONG_MINUTES or more, or the last one with nothing logged after it (no restore). A single
   short failure is the restart the 'Flash - Startup' alarm already tells. A 184 with no 182 before it, or a 182 followed by
   another 182, is a failure of unknown length.
-* Preempt max presence (preempt_max_presence_check_enabled; 110, 102, 104): a preempt call the controller dropped at its max
-  presence time, per preempt number, with the longest such call (its 102 to its 104).
 * TSP not granted (tsp_not_granted_check_enabled; 112-115, 118): a TSP number with TSP_MIN_CHECK_INS or more check-ins (112)
   of which none got priority (113 early green, 114 extend green or 118 service, same number, from the check-in to its
   check-out 115 or TSP_OPEN_MINUTES), judged only where another TSP number of the signal got priority that day: a
@@ -39,7 +37,7 @@ CATEGORY = 'Controller events'
 REVIEW = 'review'
 
 MANUAL_CONTROL, INTERVAL_ADVANCE, STOP_TIME = 'manual control', 'interval advance', 'stop time'
-POWER_FAILURE, PREEMPT_MAX_PRESENCE = 'power failure', 'preempt max presence'
+POWER_FAILURE = 'power failure'
 TSP_NOT_GRANTED, TSP_NO_CHECK_OUT = 'TSP not granted', 'TSP check-in without check-out'
 
 # Each check's switch and the events it reads.
@@ -48,7 +46,6 @@ CHECKS = {
     'interval_advance_check_enabled': (INTERVAL_ADVANCE, (178, 179)),
     'stop_time_check_enabled': (STOP_TIME, (102, 104, 173, 174, 180, 182, 184)),
     'power_failure_check_enabled': (POWER_FAILURE, (182, 184)),
-    'preempt_max_presence_check_enabled': (PREEMPT_MAX_PRESENCE, (102, 104, 110)),
     'tsp_not_granted_check_enabled': (TSP_NOT_GRANTED, (112, 113, 114, 115, 118)),
     'tsp_check_out_check_enabled': (TSP_NO_CHECK_OUT, (112, 115)),
 }
@@ -156,18 +153,6 @@ power AS (
   FROM fails GROUP BY d
   HAVING COUNT(*) >= {min_failures} OR MAX(secs) >= {long_seconds} OR bool_or(unrestored)),"""
 
-_MAX_PRESENCE = """
-mx AS (
-  SELECT m.d, m.p, m.ts, c.ts AS t_on, o.ts AS t_off
-  FROM (SELECT * FROM ev WHERE code = 110 AND ts >= {start} AND ts < {end}) m
-  ASOF LEFT JOIN (SELECT * FROM ev WHERE code = 102) c ON c.d = m.d AND c.p = m.p AND c.ts <= m.ts
-  ASOF LEFT JOIN (SELECT * FROM ev WHERE code = 104) o ON o.d = m.d AND o.p = m.p AND o.ts >= m.ts),
-maxp AS (
-  SELECT d, '{check}' AS chk, p AS num, COUNT(*) AS n, NULL::BIGINT AS total, MIN(ts) AS t_first, MAX(ts) AS t_last,
-         NULL::DOUBLE AS secs, MAX(epoch(COALESCE(t_off, {data_end})) - epoch(t_on)) AS longest,
-         bool_or(t_off IS NULL) AS still_on
-  FROM mx GROUP BY d, p),"""
-
 # TSP check-ins of the report day with their check-out (the next 115 of the number) and whether priority was given.
 _TSP = """
 tin AS (SELECT d, ts, p FROM ev WHERE code = 112),
@@ -224,9 +209,6 @@ def findings_sql(checks, start, end, lead, data_end=None) -> str:
     if 'power_failure_check_enabled' in names:
         parts.append(_POWER.format(check=POWER_FAILURE, min_failures=POWER_MIN_FAILURES, long_seconds=POWER_LONG_MINUTES * 60, **fmt))
         selects.append('power')
-    if 'preempt_max_presence_check_enabled' in names:
-        parts.append(_MAX_PRESENCE.format(check=PREEMPT_MAX_PRESENCE, **fmt))
-        selects.append('maxp')
     if {'tsp_not_granted_check_enabled', 'tsp_check_out_check_enabled'} & set(checks):
         parts.append(_TSP.format(open_minutes=TSP_OPEN_MINUTES, repeat=TSP_REPEAT_SECONDS, **fmt))
     if 'tsp_not_granted_check_enabled' in names:
@@ -296,10 +278,6 @@ def finding_text(row) -> str:
             return f"Power failed at {_at(row['Start'])}{length}{unrestored}."
         unrestored = '; no power restored logged after the last one' if row['StillOn'] else ''
         return f"Power failed {_times(n)} from {_at(row['Start'])}{longest}{unrestored}."
-    if check == PREEMPT_MAX_PRESENCE:
-        call = f" (longest call {_length(row['LongestSeconds'])})" if _known(row['LongestSeconds']) else ''
-        when = f"at {_at(row['Start'])}" if n == 1 else f"{_times(n)} from {_at(row['Start'])}"
-        return f"Preempt {int(row['Number'])} call timed out at its max presence time {when}{call}."
     if check == TSP_NOT_GRANTED:
         return (f"TSP {int(row['Number'])}: none of {n:,} check-ins got priority from {_at(row['Start'])} to "
                 f"{_at(row['End'])}, while other TSP numbers here did.")

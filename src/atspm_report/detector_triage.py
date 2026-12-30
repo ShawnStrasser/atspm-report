@@ -1,6 +1,9 @@
 """How urgent each flagged detector or ped button is: the order and the Impact text of the Detector Health table.
 
-The fault's hours are compared, phase by phase, with the same clock hours on other days of the same day type. Each row gets a tier:
+The fault's hours are compared, phase by phase, with the same clock hours on other days of the same day type: weekdays with
+weekdays, weekend days with the last WEEKEND_DAYS weekend days. The greens and walks of a holiday or the day before one are
+compared with weekend days and other holidays, never with ordinary weekdays (Christmas Day against a usual Friday reads as
+service lost at every quiet phase), and such a day is no weekday's normal either. Each row gets a tier:
 
 - A, service lost: during the fault its own phase got far fewer greens, or ped walks, than normal for those hours.
 - B, harm to other phases: during the fault other phases waited longer or maxed out more, weighted by the traffic on them at
@@ -48,6 +51,7 @@ import numpy as np
 import pandas as pd
 
 from .duckdb_utils import TableLike, to_pandas
+from .measure_inputs import holidays
 
 MIN_CONFIDENCE = 0.5    # the health check's own suspect limit
 MIN_BIN_MINUTES = 5.0   # a 15-minute bin counts as at fault with this many minutes of it at fault
@@ -56,6 +60,13 @@ MIN_NORMAL_DAYS = 3
 # that, beyond a slack of a green an hour, is left out: 04103 Ph5 (2026-11-23) had a normal of 68 greens over 9 night hours from
 # weekends its own detector made false calls on (97 and 38 greens against a usual 2 to 15).
 OUTLIER_FACTOR, OUTLIER_SLACK_PER_BIN = 3.0, 0.25
+# A fault in weekend hours is compared with the last WEEKEND_DAYS weekend days with data. The report's own 21 days hold only
+# four or five, fewer after an outage or an earlier fault: weekend_history reaches WEEKEND_HISTORY_DAYS back for them.
+WEEKEND_DAYS = 4
+WEEKEND_HISTORY_DAYS = 42
+# Service lost is judged without the normal days on which a detector of the phase was stuck on or counted too high for this
+# many minutes: the greens of those days were its false calls, not traffic.
+FALSE_CALL_MINUTES = 60.0
 MIN_NORMAL_COVER = 0.8  # a normal day holds at least this share of the fault's clock bins
 COFAULT_SHARE = 0.25    # another phase with its own fault in this share of the row's bins is left out: its change may be its own
 # Tier A, vehicle: only a phase that almost disappears can be told from chance.
@@ -124,6 +135,7 @@ SERVICE_LOST, OTHER_PHASES, DATA_ONLY, NOT_MEASURED = 'Service lost', 'Harm to o
 SERVICE_LOST_WORDS = 'Phase stopped serving'
 SERVED_LESS_WORDS = 'Phase served less'
 PED_SERVICE_LOST_WORDS = 'Walks stopped serving'
+PED_SERVED_LESS_WORDS = 'Fewer walks served'
 URGENT_COLOUR = '#c4302b'
 TIER_ORDER = {SERVICE_LOST: 1, OTHER_PHASES: 2, DATA_ONLY: 3, NOT_MEASURED: 3}
 
@@ -138,6 +150,9 @@ FAULT_KINDS = {'stuck on': 'Stuck on', 'stuck on (together)': 'Stuck on', 'count
 PED_KINDS = {'stuck on': 'Ped stuck on', 'long hold': 'Ped stuck on', 'sudden stop': 'Ped silent',
              'never calls a walk': 'Ped never calls', 'machine-regular': 'Ped erratic', 'sustained pressing': 'Ped erratic',
              'walks without presses': 'Ped walks, no presses'}
+# The vehicle faults that call a phase with no vehicle there.
+FALSE_CALL_KINDS = ('Stuck on', 'Counts high')
+FALSE_CALL_LABELS = tuple(label for label, kind in FAULT_KINDS.items() if kind in FALSE_CALL_KINDS)
 # Tier C and Not measured: the kinds most likely to hurt come first (share of each that did, in the study).
 KIND_ORDER = {'Stuck on': 1, 'Silent': 2, 'Counts low': 3, 'Counts high': 4, 'No daily pattern': 5,
               'Ped stuck on': 1, 'Ped silent': 2, 'Ped never calls': 2, 'Ped erratic': 4, 'Ped walks, no presses': 4}
@@ -236,9 +251,10 @@ def _judged_bins(con) -> None:
 
 
 def _prepare(con, findings, detectors, ped_inputs, terminations, phase_wait, has_data, pedestrian, usual_counts, coordination,
-             window_start, window_end, baseline_days, wait_days):
+             window_start, window_end, baseline_days, wait_days, holiday_days=(), weekend_days=0, false_calls=None):
     """The tables of the comparison on con: fr rows, fb their bins, jb the bins they are judged on, pb the phases' bins, tr
-    traffic, coord coordinated hours."""
+    traffic, coord coordinated hours, dt the days' types, fc the phases' days of false calls (false_calls: DeviceId, Phase,
+    Date). holiday_days: the dates compared as weekends. The tables hold weekend days back to weekend_days before the window."""
     start, end = f"TIMESTAMP '{pd.Timestamp(window_start)}'", f"TIMESTAMP '{pd.Timestamp(window_end)}'"
     con.register('findings_in', findings)
     con.register('detectors_in', detectors)
@@ -268,7 +284,21 @@ def _prepare(con, findings, detectors, ped_inputs, terminations, phase_wait, has
         WHERE mins >= {MIN_BIN_MINUTES} AND NOT {_clock_change('ts')}""")
     _judged_bins(con)
 
-    history = f"TimeStamp >= {start} - INTERVAL {baseline_days} DAY AND TimeStamp < {end}"
+    # wk weekend, hol a holiday on a weekday, eve the weekday before a holiday; rest: the days a weekend, a holiday and its eve
+    # are compared with.
+    con.register('holidays_in', pd.DataFrame({'dy': pd.to_datetime(pd.Series(list(holiday_days), dtype=object))}))
+    con.execute(f"""CREATE TEMP TABLE dt AS
+        SELECT dy, wk, hol AND NOT wk AS hol, eve AND NOT hol AND NOT wk AS eve, wk OR hol AS rest FROM (
+          SELECT cast(d AS DATE) AS dy, isodow(d) >= 6 AS wk, cast(d AS DATE) IN (SELECT cast(dy AS DATE) FROM holidays_in) AS hol,
+                 cast(d + INTERVAL 1 DAY AS DATE) IN (SELECT cast(dy AS DATE) FROM holidays_in) AS eve
+          FROM generate_series({start} - INTERVAL {max(baseline_days, weekend_days)} DAY, {end}, INTERVAL 1 DAY) t(d))""")
+    false_calls = false_calls if false_calls is not None and not false_calls.empty else pd.DataFrame({
+        'DeviceId': pd.Series(dtype=str), 'Phase': pd.Series(dtype=float), 'Date': pd.Series(dtype='datetime64[us]')})
+    con.register('false_calls_in', false_calls)
+    con.execute("""CREATE TEMP TABLE fc AS SELECT DISTINCT m.did, f.Phase::SMALLINT AS Phase, cast(f.Date AS DATE) AS dy
+                   FROM false_calls_in f JOIN dmap m USING (DeviceId) WHERE f.Phase IS NOT NULL""")
+
+    history = f"TimeStamp >= {start} - INTERVAL {max(baseline_days, weekend_days)} DAY AND TimeStamp < {end}"
     con.register('terminations_in', terminations)
     con.register('wait_in', phase_wait)
     con.register('has_data_in', has_data)
@@ -284,11 +314,12 @@ def _prepare(con, findings, detectors, ped_inputs, terminations, phase_wait, has
       c AS (SELECT TimeStamp AS ts, m.did, max(CycleLength) AS cl FROM coordination_in JOIN dmap m USING (DeviceId) WHERE {history} GROUP BY ALL),
       ph AS (SELECT DISTINCT did, Phase FROM (SELECT did, Phase FROM t UNION SELECT did, Phase FROM w UNION SELECT did, Phase FROM p WHERE walks > 0 OR presses > 0)
              WHERE Phase BETWEEN 1 AND 16)
-      SELECT h.did, ph.Phase::SMALLINT AS Phase, h.ts, cast(h.ts AS DATE) AS dy, cast(h.ts AS TIME) AS clock, isodow(h.ts) >= 6 AS wk,
+      SELECT h.did, ph.Phase::SMALLINT AS Phase, h.ts, cast(h.ts AS DATE) AS dy, cast(h.ts AS TIME) AS clock, dt.wk, dt.rest, dt.eve,
              coalesce(t.maxouts, 0)::INT AS maxouts, coalesce(t.gapouts, 0)::INT AS gapouts, w.wait::FLOAT AS wait,
              coalesce(p.walks, 0)::INT AS walks, coalesce(p.presses, 0)::INT AS presses, c.cl::SMALLINT AS cl
-      FROM h JOIN ph USING (did) LEFT JOIN t USING (ts, did, Phase) LEFT JOIN w USING (ts, did, Phase) LEFT JOIN p USING (ts, did, Phase) LEFT JOIN c USING (ts, did)
-      WHERE NOT {_clock_change('h.ts')}""")
+      FROM h JOIN ph USING (did) JOIN dt ON dt.dy = cast(h.ts AS DATE)
+      LEFT JOIN t USING (ts, did, Phase) LEFT JOIN w USING (ts, did, Phase) LEFT JOIN p USING (ts, did, Phase) LEFT JOIN c USING (ts, did)
+      WHERE NOT {_clock_change('h.ts')} AND (h.ts >= {start} - INTERVAL {baseline_days} DAY OR dt.rest)""")
     # Rough vehicles per bin on each phase on a usual day: its largest detector function, leaving out bike detectors.
     con.register('usual_in', usual_counts)
     con.execute("""CREATE TEMP TABLE tr AS
@@ -298,60 +329,95 @@ def _prepare(con, findings, detectors, ped_inputs, terminations, phase_wait, has
                  WHERE d.Phase IS NOT NULL AND coalesce(d.Function, '') <> 'Bike' GROUP BY ALL)
       SELECT did, Phase, wk, clock, max(v)::FLOAT AS veh FROM a GROUP BY ALL""")
     # A phase behaves as coordinated at an hour when the signal runs a cycle, it is served every cycle and almost never gaps out.
-    con.execute("""CREATE TEMP TABLE coord AS
+    con.execute(f"""CREATE TEMP TABLE coord AS
       SELECT did, Phase, wk, hour(ts) AS hr, avg(CASE WHEN cl > 0 THEN 1 ELSE 0 END) AS cyc_share,
              median((maxouts + gapouts) * cl / 900.0) FILTER (cl > 0) AS served,
              sum(gapouts) FILTER (cl > 0) * 1.0 / nullif(sum(maxouts + gapouts) FILTER (cl > 0), 0) AS gap_share
-      FROM pb GROUP BY ALL""")
+      FROM pb WHERE ts >= {start} - INTERVAL {baseline_days} DAY GROUP BY ALL""")
 
 
 def _compare(con, wait_start) -> None:
     """pr: one row per fr row and phase of its signal, the hours it is judged on against the same hours on other days.
-    days: the same day by day (the fault day and each normal day), for the Bayes test."""
+    days: the same day by day (the fault day and each normal day), for the Bayes test.
+
+    A fault day has two sets of normal days: for the service (greens, walks) and for the harm (waits, max outs). They are the same
+    days, weekdays or the last WEEKEND_DAYS weekend days, except for a holiday or the day before one (days off): its service is
+    compared with weekend days and holidays (use 1), its waits and max outs with ordinary weekdays (use 2), since a signal runs
+    its weekday plans on most of them. On the holiday itself some phases have next to no traffic, so its greens count only
+    when the phase got none at all through the fault."""
     con.execute("""CREATE TEMP TABLE ep AS
-       SELECT r.rid, r.did, b.ts, cast(b.ts AS DATE) AS fday, cast(b.ts AS TIME) AS clock, isodow(b.ts) >= 6 AS wk FROM fr r JOIN jb b USING (rid)""")
+       SELECT r.rid, r.did, b.ts, dt.dy AS fday, cast(b.ts AS TIME) AS clock, dt.wk, dt.hol, NOT dt.wk AND (dt.rest OR dt.eve) AS day_off
+       FROM fr r JOIN jb b USING (rid) JOIN dt ON dt.dy = cast(b.ts AS DATE)""")
     con.execute("""CREATE TEMP TABLE per_day AS
-       SELECT e.rid, e.fday, p.Phase, p.dy, count(*) AS nb, sum(maxouts) AS maxouts, sum(maxouts + gapouts) AS services, sum(walks) AS walks,
-              sum(presses) AS presses, avg(wait) AS wait
-       FROM ep e JOIN pb p ON p.did = e.did AND p.clock = e.clock AND p.wk = e.wk
-       ANTI JOIN ex x ON x.rid = e.rid AND x.ts = p.ts AND p.dy <> e.fday
-       GROUP BY ALL""")
+       WITH same AS (SELECT e.rid, e.fday, CASE WHEN e.day_off THEN 2 ELSE 0 END AS use, p.*
+                     FROM ep e JOIN pb p ON p.did = e.did AND p.clock = e.clock AND p.wk = e.wk
+                     WHERE p.dy <> e.fday AND (p.wk OR NOT (p.rest OR p.eve))
+                     UNION ALL
+                     SELECT e.rid, e.fday, 1, p.*
+                     FROM (SELECT * FROM ep WHERE day_off) e JOIN pb p ON p.did = e.did AND p.clock = e.clock AND p.rest
+                     WHERE p.dy <> e.fday),
+       found AS (SELECT s.* FROM same s ANTI JOIN ex x ON x.rid = s.rid AND x.ts = s.ts
+                 UNION ALL SELECT e.rid, e.fday, NULL, p.* FROM ep e JOIN pb p ON p.did = e.did AND p.ts = e.ts)
+       SELECT rid, fday, use, Phase, dy, any_value(rest) AS rest, count(*) AS nb, sum(maxouts) AS maxouts, sum(maxouts + gapouts) AS services,
+              sum(walks) AS walks, sum(presses) AS presses, avg(wait) AS wait
+       FROM found GROUP BY ALL""")
     con.execute(f"""CREATE TEMP TABLE norm AS
        WITH fd AS (SELECT rid, fday, Phase, nb FROM per_day WHERE dy = fday),
-       o0 AS (SELECT o.* FROM per_day o JOIN fd f USING (rid, fday, Phase) WHERE o.dy <> o.fday AND o.nb >= {MIN_NORMAL_COVER} * f.nb),
+       o0 AS (SELECT o.* FROM per_day o JOIN fd f USING (rid, fday, Phase) WHERE o.dy <> o.fday AND o.nb >= {MIN_NORMAL_COVER} * f.nb
+              -- weekend days: twice the days wanted, so that weeks long past do not decide which of the latest are odd
+              QUALIFY NOT o.rest OR row_number() OVER (PARTITION BY rid, fday, use, Phase ORDER BY o.dy DESC) <= {2 * WEEKEND_DAYS}),
        -- a day far off the others in the phase's own greens (the detector's own earlier faults, false calls) is no normal
-       m AS (SELECT rid, fday, Phase, median(services * 1.0 / nb) AS m1 FROM o0 GROUP BY ALL),
-       o AS (SELECT o0.* FROM o0 JOIN m USING (rid, fday, Phase)
+       m AS (SELECT rid, fday, use, Phase, median(services * 1.0 / nb) AS m1 FROM o0 GROUP BY ALL),
+       o AS (SELECT o0.* FROM o0 JOIN m USING (rid, fday, use, Phase)
              WHERE services * 1.0 / nb <= {OUTLIER_FACTOR} * m.m1 + {OUTLIER_SLACK_PER_BIN}
-               AND services * 1.0 / nb >= m.m1 / {OUTLIER_FACTOR} - {OUTLIER_SLACK_PER_BIN})
-       SELECT rid, fday, Phase, count(*) AS ndays,
-              median(services * 1.0 / nb) AS s_n, quantile_cont(services * 1.0 / nb, 0.1) AS s_q10,
+               AND services * 1.0 / nb >= m.m1 / {OUTLIER_FACTOR} - {OUTLIER_SLACK_PER_BIN}
+             QUALIFY NOT rest OR row_number() OVER (PARTITION BY rid, fday, use, Phase ORDER BY dy DESC) <= {WEEKEND_DAYS}),
+       -- the greens of a day whose detectors made false calls to the phase are not its usual greens, where enough other days are left
+       oc AS (SELECT o.*, fc.dy IS NOT NULL AS false_calls, count(*) FILTER (fc.dy IS NULL) OVER (PARTITION BY rid, fday, use, o.Phase) AS clean
+              FROM o JOIN fr r USING (rid) LEFT JOIN fc ON fc.did = r.did AND fc.Phase = o.Phase AND fc.dy = o.dy)
+       SELECT rid, fday, use, Phase, count(*) AS ndays, any_value(clean) < {MIN_NORMAL_DAYS} AS few_clean,
+              median(services * 1.0 / nb) AS s_all,
+              median(services * 1.0 / nb) FILTER (NOT false_calls OR clean < {MIN_NORMAL_DAYS}) AS s_n,
+              quantile_cont(services * 1.0 / nb, 0.1) FILTER (NOT false_calls OR clean < {MIN_NORMAL_DAYS}) AS s_q10,
               median(100.0 * maxouts / nullif(services, 0)) AS pct_n,
               median(walks * 1.0 / nb) AS wk_n, min(walks * 1.0 / nb) AS wk_min, median(presses * 1.0 / nb) AS pr_n,
-              median(wait) FILTER (dy >= DATE '{wait_start}') AS wait_n
-       FROM o GROUP BY ALL HAVING count(*) >= {MIN_NORMAL_DAYS}""")
+              median(wait) FILTER (dy >= DATE '{wait_start}' OR rest) AS wait_n
+       FROM oc GROUP BY ALL HAVING count(*) >= {MIN_NORMAL_DAYS}""")
     con.execute("""CREATE TEMP TABLE veh AS
        SELECT e.rid, e.fday, t.Phase, sum(t.veh) AS veh FROM ep e JOIN tr t ON t.did = e.did AND t.clock = e.clock AND t.wk = e.wk GROUP BY ALL""")
-    con.execute("""CREATE TEMP TABLE cmp AS
+    # n the harm's normal, s the service's.
+    con.execute(f"""CREATE TEMP TABLE cmp AS
+       WITH f AS (SELECT p.*, dt.hol AND sum(CASE WHEN r.DetectorType = '{PED}' THEN p.walks ELSE p.services END)
+                                             OVER (PARTITION BY p.rid, p.Phase) > 0 AS quiet
+                  FROM per_day p JOIN fr r USING (rid) JOIN dt ON dt.dy = p.fday WHERE p.dy = p.fday)
        SELECT f.rid, f.fday, f.Phase, f.nb, f.services, f.maxouts, f.wait, f.walks, f.presses, coalesce(v.veh, 0) AS veh, n.ndays,
-              n.s_n * f.nb AS sn, n.s_q10 * f.nb AS sq10, n.pct_n, n.wk_n * f.nb AS wkn, n.wk_min * f.nb AS wkmin, n.wait_n
-       FROM per_day f LEFT JOIN norm n USING (rid, fday, Phase) LEFT JOIN veh v USING (rid, fday, Phase) WHERE f.dy = f.fday""")
+              n.s_all * f.nb AS sn_m, n.pct_n, n.wait_n, s.ndays AS sdays, s.s_n * f.nb AS sn, s.s_q10 * f.nb AS sq10,
+              s.wk_n * f.nb AS wkn, s.wk_min * f.nb AS wkmin, s.few_clean
+       FROM f LEFT JOIN norm n ON n.rid = f.rid AND n.fday = f.fday AND n.Phase = f.Phase AND n.use IN (0, 2)
+       LEFT JOIN norm s ON s.rid = f.rid AND s.fday = f.fday AND s.Phase = f.Phase AND s.use IN (0, 1) AND NOT f.quiet
+       LEFT JOIN veh v ON v.rid = f.rid AND v.fday = f.fday AND v.Phase = f.Phase""")
     con.execute(f"""CREATE TEMP TABLE days AS
-       SELECT d.rid, d.fday, d.Phase, d.dy, d.dy = d.fday AS fault, d.wait, d.dy >= DATE '{wait_start}' AS waits,
+       SELECT d.rid, d.fday, d.Phase, d.dy, d.dy = d.fday AS fault, d.wait, d.dy >= DATE '{wait_start}' OR d.rest AS waits,
               100.0 * d.maxouts / nullif(d.services, 0) AS pct, coalesce(v.veh, 0) AS veh
        FROM per_day d JOIN (SELECT rid, fday, Phase, nb FROM per_day WHERE dy = fday) f USING (rid, fday, Phase)
        LEFT JOIN veh v USING (rid, fday, Phase)
-       WHERE d.dy = d.fday OR d.nb >= {MIN_NORMAL_COVER} * f.nb""")
+       WHERE d.dy = d.fday OR (d.use <> 1 AND d.nb >= {MIN_NORMAL_COVER} * f.nb)
+       QUALIFY NOT d.rest OR d.dy = d.fday OR row_number() OVER (PARTITION BY d.rid, d.fday, d.Phase, d.dy = d.fday ORDER BY d.dy DESC) <= {WEEKEND_DAYS}""")
+    # hours and services: of the days with a normal for the service, as their usual greens (sn); hours_m, services_m and sn_m: of
+    # those with a normal for the harm. Hours of all the days when none has one.
     con.execute("""CREATE TEMP TABLE pr AS
-       SELECT rid, Phase, sum(nb) / 4.0 AS hours, count(ndays) AS mdays,
-              sum(services) FILTER (ndays IS NOT NULL) AS services, sum(sn) AS sn, sum(sq10) AS sq10,
+       SELECT rid, Phase, coalesce(sum(nb) FILTER (sdays IS NOT NULL), sum(nb)) / 4.0 AS hours, count(sdays) AS sdays,
+              coalesce(sum(nb) FILTER (ndays IS NOT NULL), sum(nb)) / 4.0 AS hours_m, count(ndays) AS mdays,
+              coalesce(bool_or(few_clean), FALSE) AS false_calls,
+              sum(services) FILTER (sdays IS NOT NULL) AS services, sum(sn) AS sn, sum(sq10) AS sq10,
+              sum(services) FILTER (ndays IS NOT NULL) AS services_m, sum(sn_m) AS sn_m,
               sum(maxouts) FILTER (ndays IS NOT NULL) AS maxouts, sum(services * pct_n / 100.0) FILTER (ndays IS NOT NULL) AS maxouts_n,
               sum(veh) FILTER (ndays IS NOT NULL) AS veh_m,
               sum(nb * wait) FILTER (wait_n IS NOT NULL) / nullif(sum(nb) FILTER (wait_n IS NOT NULL AND wait IS NOT NULL), 0) AS wait,
               sum(nb * wait_n) FILTER (wait IS NOT NULL) / nullif(sum(nb) FILTER (wait_n IS NOT NULL AND wait IS NOT NULL), 0) AS wait_n,
               sum(veh * (wait - wait_n)) FILTER (wait IS NOT NULL AND wait_n IS NOT NULL) AS extra_veh_s,
               sum(veh) FILTER (wait IS NOT NULL AND wait_n IS NOT NULL) AS veh_w,
-              sum(walks) FILTER (ndays IS NOT NULL) AS walks, sum(wkn) AS wkn, sum(wkmin) AS wkmin
+              sum(walks) FILTER (sdays IS NOT NULL) AS walks, sum(wkn) AS wkn, sum(wkmin) AS wkmin
        FROM cmp GROUP BY ALL""")
     con.execute(f"""CREATE TEMP TABLE cofault AS
        WITH n AS (SELECT rid, count(*) AS nb FROM ep GROUP BY 1),
@@ -369,10 +435,10 @@ def _compare(con, wait_start) -> None:
 
 def _roll_up(group: pd.DataFrame, days: float) -> dict:
     """The row's numbers over a set of phases."""
-    with_services = group[group['services'] > 0]
+    with_services = group[group['services_m'] > 0]
     weight_m = with_services['veh_m'].sum()
     weight_w = group['veh_w'].sum()
-    change = (with_services['maxouts'] - with_services['maxouts_n']) / with_services['services']
+    change = (with_services['maxouts'] - with_services['maxouts_n']) / with_services['services_m']
     return {
         'OtherWaitUp': group['extra_veh_s'].sum() / weight_w if weight_w > 0 else float('nan'),
         'ExtraVehHoursPerDay': group['extra_veh_s'].sum() / 3600.0 / days,
@@ -579,8 +645,8 @@ def _impact_text(row: pd.Series, phases: pd.DataFrame, delay: Optional[dict] = N
             parts.append(told if told is not None else _phase_wait_words(row, over, named))
             hurt += waits['Phase'].astype(int).tolist()
         if row['MaxOutHarm']:
-            served = phases[phases['services'] > 0].assign(
-                pct_n=lambda t: 100.0 * t['maxouts_n'] / t['services'], pct=lambda t: 100.0 * t['maxouts'] / t['services'])
+            served = phases[phases['services_m'] > 0].assign(
+                pct_n=lambda t: 100.0 * t['maxouts_n'] / t['services_m'], pct=lambda t: 100.0 * t['maxouts'] / t['services_m'])
             moved = served[served['pct'] - served['pct_n'] >= NAMED_MAX_OUT_POINTS].sort_values('pct', ascending=False)
             named = [f"Ph{int(p.Phase)} {p.pct_n:.0f}% to {p.pct:.0f}%" for p in moved.itertuples()]
             if parts:
@@ -635,8 +701,8 @@ def _impact_facts(row: pd.Series, phases: pd.DataFrame, delay: Optional[dict] = 
             named = ', '.join(f"Ph{int(p.Phase)} {p.wait_n:.0f} to {p.wait:.0f} s" for p in waits.itertuples())
             facts.append({'text': f"Phase wait, normal to {during}: {named}", 'chart': 'wait', 'phases': waits['Phase'].astype(int).tolist()})
     if row['MaxOutHarm']:
-        served = phases[phases['services'] > 0].assign(
-            pct_n=lambda t: 100.0 * t['maxouts_n'] / t['services'], pct=lambda t: 100.0 * t['maxouts'] / t['services'])
+        served = phases[phases['services_m'] > 0].assign(
+            pct_n=lambda t: 100.0 * t['maxouts_n'] / t['services_m'], pct=lambda t: 100.0 * t['maxouts'] / t['services_m'])
         moved = served[served['pct'] - served['pct_n'] >= NAMED_MAX_OUT_POINTS].sort_values('pct', ascending=False)
         named = ', '.join(f"Ph{int(p.Phase)} {p.pct_n:.0f}% to {p.pct:.0f}%" for p in moved.itertuples())
         facts.append({'text': f"Max outs, normal to {during}: {named}", 'chart': 'max out', 'phases': moved['Phase'].astype(int).tolist()})
@@ -659,9 +725,9 @@ def _own_phase(row: dict, mine: pd.DataFrame, days: float) -> dict:
     """What a row's own phase and the phases it is judged on did during the fault."""
     empty = mine.head(0)
     own = mine[mine['Phase'] == row['Phase']] if pd.notna(row['Phase']) else empty
-    others = mine[(mine['Phase'] != row['Phase']) & mine['sn'].gt(0)]
+    others = mine[(mine['Phase'] != row['Phase']) & mine['sn_m'].gt(0)]
     counted = others[~others['own_fault']]
-    all_phases = mine[mine['sn'].gt(0)]
+    all_phases = mine[mine['sn_m'].gt(0)]
     # No other phase free of faults of its own: judge the whole signal, its own phase included.
     signal_wide = counted.empty and len(all_phases) > 1
     judged = all_phases if signal_wide else counted
@@ -669,17 +735,20 @@ def _own_phase(row: dict, mine: pd.DataFrame, days: float) -> dict:
     get = lambda name: float(first[name]) if first is not None and pd.notna(first[name]) else float('nan')
     sn, services, walks, wkn = get('sn'), get('services'), get('walks'), get('wkn')
     maxouts, maxouts_n = get('maxouts'), get('maxouts_n')
+    services_m, sn_m = get('services_m'), get('sn_m')
     own_ratio = services / sn if sn > 0 else float('nan')
+    ratio_m = services_m / sn_m if sn_m > 0 else float('nan')
     other_sn = counted['sn'].sum()
-    own_up = 100.0 * (maxouts - maxouts_n) / services if services > 0 else float('nan')
+    own_up = 100.0 * (maxouts - maxouts_n) / services_m if services_m > 0 else float('nan')
     vehicle = row['DetectorType'] != PED
     if vehicle:
-        acted = sn >= UNMEASURED_NORMAL_SERVICES and (own_ratio >= ACTED_RATIO or own_up >= ACTED_MAX_OUT_UP)
+        acted = sn_m >= UNMEASURED_NORMAL_SERVICES and (ratio_m >= ACTED_RATIO or own_up >= ACTED_MAX_OUT_UP)
     else:
         acted = walks >= ACTED_RATIO * max(wkn, 1.0)
-    return dict(judged=judged, counted=counted, signal_wide=signal_wide, first=first, numbers=_roll_up(judged, days), sn=sn, services=services,
+    return dict(judged=judged, counted=counted, signal_wide=signal_wide, first=first, numbers=_roll_up(judged, days), sn=sn, sn_m=sn_m, services=services,
                 sq10=get('sq10'), walks=walks, wkn=wkn, wkmin=get('wkmin'), own_ratio=own_ratio, own_up=own_up, vehicle=vehicle,
                 other_ratio=counted['services'].sum() / other_sn if other_sn > 0 else float('nan'),
+                false_calls=bool(first is not None and first['false_calls']),
                 measured_days=int(first['mdays']) if first is not None and pd.notna(first['mdays']) else 0, acted=bool(acted))
 
 
@@ -715,7 +784,7 @@ def _tiers(rows: pd.DataFrame, phases: pd.DataFrame, days: float, daily: pd.Data
             tier, why = NOT_MEASURED, 'phase unknown'
         elif measured_days == 0:
             tier, why = NOT_MEASURED, 'no normal to compare'
-        elif vehicle and (0.0 if pd.isna(sn) else sn) < UNMEASURED_NORMAL_SERVICES and xveh < HARM_VEHICLE_HOURS_PER_DAY:
+        elif vehicle and (0.0 if pd.isna(found['sn_m']) else found['sn_m']) < UNMEASURED_NORMAL_SERVICES and xveh < HARM_VEHICLE_HOURS_PER_DAY:
             tier, why = NOT_MEASURED, 'too few services'
         if wait_harm or max_out_harm:
             tier = OTHER_PHASES
@@ -727,8 +796,10 @@ def _tiers(rows: pd.DataFrame, phases: pd.DataFrame, days: float, daily: pd.Data
             lost = ((wkn >= LOST_PED_MIN_NORMAL_WALKS and walks <= LOST_PED_RATIO * wkn and walks < wkmin)
                     or (row['Kind'] == 'Ped silent' and wkn >= 1 and walks <= LOST_PED_RATIO * wkn))
         # An input stuck on calls its phase all the time: fewer greens then are longer ones, so a phase that was served
-        # at all has not lost service (for example 1 green against 24, 43 min of green against 25).
-        if vehicle and row['Kind'] == 'Stuck on' and services > 0:
+        # at all has not lost service (for example 1 green against 24, 43 min of green against 25). One
+        # that counts too high calls it too often: it does not take greens away either. Nor are fewer greens a loss when the
+        # usual ones were a detector's false calls. A phase with no green at all is told whatever its usual days were.
+        if vehicle and services > 0 and (row['Kind'] in FALSE_CALL_KINDS or found['false_calls']):
             lost = False
         if lost:
             tier = SERVICE_LOST
@@ -737,7 +808,7 @@ def _tiers(rows: pd.DataFrame, phases: pd.DataFrame, days: float, daily: pd.Data
         if row['Kind'] == 'Ped never calls':
             tier = SERVICE_LOST
         record = {**row, **numbers, 'Tier': tier, 'NotMeasured': why, 'SignalWide': signal_wide, 'OwnRatio': own_ratio, 'OtherRatio': other_ratio,
-                  'FaultHours': float(first['hours']) if first is not None else float(row['fault_hours']),
+                  'FaultHours': float(first['hours' if tier == SERVICE_LOST else 'hours_m']) if first is not None else float(row['fault_hours']),
                   'Services': services, 'NormalServices': sn, 'Walks': walks, 'NormalWalks': wkn,
                   'Lost': (wkn - walks if not vehicle else sn - services) / days,
                   'Coordinated': vehicle and pd.notna(row['coord_share']) and row['coord_share'] >= 0.5,
@@ -776,12 +847,13 @@ def _delays(con, wanted: pd.DataFrame, approach_delay, arrival_on_green, faults,
     bins = mi.unmasked(bins, faults, mi.ADVANCE, '15 MINUTE', 'ts')
     con.register('dl_in', bins)
     return con.execute(f"""
-        WITH d AS (SELECT m.did, dl.Phase, dl.ts, cast(dl.ts AS DATE) AS dy, cast(dl.ts AS TIME) AS clock, isodow(dl.ts) >= 6 AS wk,
-                          dl.dsum, dl.veh FROM dl_in dl JOIN dmap m USING (DeviceId)),
+        WITH d AS (SELECT m.did, dl.Phase, dl.ts, dt.dy, cast(dl.ts AS TIME) AS clock, dt.wk, dt.rest, dt.eve,
+                          dl.dsum, dl.veh FROM dl_in dl JOIN dmap m USING (DeviceId) JOIN dt ON dt.dy = cast(dl.ts AS DATE)),
         fbins AS (SELECT rid, fday, count(*) AS nb FROM ep WHERE rid IN (SELECT rid FROM wanted_in) GROUP BY ALL),
         per AS (SELECT e.rid, e.fday, w.Phase, d.dy, count(*) AS nb, sum(d.dsum) AS ds, sum(d.veh) AS v
                 FROM ep e JOIN wanted_in w USING (rid)
-                JOIN d ON d.did = e.did AND d.Phase = w.Phase AND d.clock = e.clock AND d.wk = e.wk
+                JOIN d ON d.did = e.did AND d.Phase = w.Phase AND d.clock = e.clock
+                      AND (d.dy = e.fday OR d.wk = e.wk AND (d.wk OR NOT (d.rest OR d.eve)))
                 ANTI JOIN ex x ON x.rid = e.rid AND x.ts = d.ts AND d.dy <> e.fday
                 GROUP BY ALL),
         n AS (SELECT p.rid, p.fday, p.Phase, median(p.ds / p.v) AS dpv_n, count(*) AS nd
@@ -844,11 +916,51 @@ def _retell_with_delay(con, ranked: pd.DataFrame, phases: pd.DataFrame, days: fl
     return ranked
 
 
+def weekend_dates(window_start, window_end, history_days: int = WEEKEND_HISTORY_DAYS) -> list:
+    """The dates of weekend_history: the weekend days and holidays of the history_days before the health window. None when the
+    window has no weekend day, holiday or day before one, whose faults alone are compared with them."""
+    window_start, window_end = pd.Timestamp(window_start).normalize(), pd.Timestamp(window_end).normalize()
+    first = window_start - pd.Timedelta(days=history_days)
+    off = {pd.Timestamp(day) for day in holidays(first, window_end)}
+    window = pd.date_range(window_start, window_end, inclusive='left')
+    if not any(day.day_of_week >= 5 or day in off or day + pd.Timedelta(days=1) in off for day in window):
+        return []
+    return [day.date() for day in pd.date_range(first, window_start, inclusive='left') if day.day_of_week >= 5 or day in off]
+
+
+def _with_weekends(table: pd.DataFrame, earlier: TableLike) -> pd.DataFrame:
+    """A 15-minute table with the rows of `earlier` from before its own first day in front, in the columns both have."""
+    if earlier is None or table.empty:
+        return table
+    earlier = to_pandas(earlier)
+    first = pd.to_datetime(table['TimeStamp']).min().normalize()
+    earlier = earlier[pd.to_datetime(earlier['TimeStamp']) < first]
+    if earlier.empty:
+        return table
+    columns = [column for column in table.columns if column in earlier.columns]
+    return pd.concat([earlier[columns].assign(DeviceId=earlier['DeviceId'].astype(str)), table.assign(DeviceId=table['DeviceId'].astype(str))],
+                     ignore_index=True)
+
+
+def false_call_days(minutes: Optional[pd.DataFrame], detectors: pd.DataFrame) -> pd.DataFrame:
+    """The days (DeviceId, Phase, Date) a vehicle detector of a phase was stuck on or counted too high for FALSE_CALL_MINUTES or
+    more, from the daily minutes (atspm_detector_minutes, FalseCallMinutes; days stored before it was kept count as none)."""
+    columns = ['DeviceId', 'Phase', 'Date']
+    if minutes is None or minutes.empty or 'FalseCallMinutes' not in minutes or detectors is None or detectors.empty:
+        return pd.DataFrame(columns=columns)
+    days = minutes[(minutes['DetectorType'] != PED) & (pd.to_numeric(minutes['FalseCallMinutes'], errors='coerce') >= FALSE_CALL_MINUTES)]
+    days = days[['DeviceId', 'Detector', 'Date']].astype({'DeviceId': str, 'Detector': int})
+    found = days.merge(detectors[['DeviceId', 'Detector', 'Phase']].astype({'DeviceId': str, 'Detector': int}), on=['DeviceId', 'Detector'])
+    return found[found['Phase'].notna()][columns].drop_duplicates().reset_index(drop=True)
+
+
 def rank_detectors(findings: pd.DataFrame, detectors: pd.DataFrame, terminations: TableLike, phase_wait: TableLike,
                    has_data: TableLike, report_day, days: int = 3, baseline_days: int = 18, wait_days: int = 11,
                    pedestrian: TableLike = None, ped_inputs: pd.DataFrame = None, usual_counts: pd.DataFrame = None,
                    coordination: TableLike = None, approach_delay: TableLike = None, arrival_on_green: TableLike = None,
-                   measure_faults: pd.DataFrame = None, delay_notes: Optional[list] = None) -> pd.DataFrame:
+                   measure_faults: pd.DataFrame = None, delay_notes: Optional[list] = None,
+                   weekend_history: Optional[dict] = None, weekend_history_days: int = WEEKEND_HISTORY_DAYS,
+                   holidays_as_weekends: bool = True, false_calls: pd.DataFrame = None) -> pd.DataFrame:
     """One row per flagged detector or ped button at its most urgent fault, most urgent first (RANK_COLUMNS).
 
     findings: the health findings of the window. detectors: detector_info() rows (DeviceId, Detector, Phase, Function).
@@ -857,6 +969,10 @@ def rank_detectors(findings: pd.DataFrame, detectors: pd.DataFrame, terminations
     button calls. usual_counts: usual_detector_counts(), the traffic weights; without it no harm to other phases can be measured.
     approach_delay and arrival_on_green (atspm's tables, optional): the harm to other phases is then told as delay per vehicle
     where it was measured (_delay_words); measure_faults: measure_inputs.fault_spans(), the bins whose advance zones it leaves out.
+    weekend_history (optional): {terminations, has_data, phase_wait, pedestrian} of the weekend days and holidays before those
+    tables' first day, back to weekend_history_days before the window. holidays_as_weekends: a holiday (measure_inputs.holidays)
+    and the day before have their greens compared with weekend days and holidays, and are no weekday's normal. false_calls: false_call_days(),
+    the days whose greens are left out of a phase's usual ones when service lost is judged.
     delay_notes: a list to which each harmed phase's (DeviceId, Detector, Phase, how it was told) is added, for review.
     """
     empty = pd.DataFrame(columns=RANK_COLUMNS)
@@ -866,9 +982,12 @@ def rank_detectors(findings: pd.DataFrame, detectors: pd.DataFrame, terminations
         return empty
     window_end = pd.Timestamp(report_day).normalize() + pd.Timedelta(days=1)
     window_start = window_end - pd.Timedelta(days=days)
+    weekend_history = weekend_history if weekend_history_days > baseline_days and weekend_history else {}
+    longer = lambda name, table: _with_weekends(to_pandas(table), weekend_history.get(name))
     frames = dict(
-        terminations=to_pandas(terminations), phase_wait=to_pandas(phase_wait), has_data=to_pandas(has_data),
-        pedestrian=to_pandas(pedestrian) if pedestrian is not None else pd.DataFrame({
+        terminations=longer('terminations', terminations), phase_wait=longer('phase_wait', phase_wait),
+        has_data=longer('has_data', has_data),
+        pedestrian=longer('pedestrian', pedestrian) if pedestrian is not None else pd.DataFrame({
             'TimeStamp': pd.Series(dtype='datetime64[us]'), 'DeviceId': pd.Series(dtype=str), 'Phase': pd.Series(dtype=int),
             'PedServices': pd.Series(dtype=int), 'PedActuation': pd.Series(dtype=int)}),
         ped_inputs=ped_inputs if ped_inputs is not None else pd.DataFrame({
@@ -881,11 +1000,14 @@ def rank_detectors(findings: pd.DataFrame, detectors: pd.DataFrame, terminations
     )
     detector_table = detectors.assign(Function=detectors['Function'] if 'Function' in detectors.columns else None)
     wait_start = (window_start - pd.Timedelta(days=wait_days)).date()
+    weekend_days = weekend_history_days if weekend_history else 0
     con = duckdb.connect()
     try:
         _prepare(con, findings.assign(DeviceId=findings['DeviceId'].astype(str)), detector_table, frames['ped_inputs'],
                  frames['terminations'], frames['phase_wait'], frames['has_data'], frames['pedestrian'], frames['usual_counts'],
-                 frames['coordination'], window_start, window_end, baseline_days, wait_days)
+                 frames['coordination'], window_start, window_end, baseline_days, wait_days,
+                 holidays(window_start - pd.Timedelta(days=max(baseline_days, weekend_days)), window_end) if holidays_as_weekends else (),
+                 weekend_days, false_calls)
         _compare(con, wait_start)
         rows = con.execute("""SELECT r.DeviceId, r.DetectorType, r.Detector, r.Kind, r.Phase, r.rid, r.Confidence, j.grp, j.alone, c.coord_share,
                                      (SELECT count(*) FROM fb b WHERE b.rid = r.rid) / 4.0 AS fault_hours
@@ -953,7 +1075,7 @@ def impact_label(row) -> str:
     if tier == NOT_MEASURED:
         return text
     if tier == SERVICE_LOST:   # the most urgent: the phase is not being served (its walks, for a ped button)
-        words = (PED_SERVICE_LOST_WORDS if row.get('DetectorType') == PED else
+        words = ((PED_SERVICE_LOST_WORDS if re.search(r': 0 walks\b|no walk ever', text) else PED_SERVED_LESS_WORDS) if row.get('DetectorType') == PED else
                  SERVICE_LOST_WORDS if re.search(r'\bgot 0 greens\b', text) else SERVED_LESS_WORDS)
         return f"<font color='{URGENT_COLOUR}'><b>{words}.</b></font> {text}"
     return f"<b>{tier}.</b> {text}"

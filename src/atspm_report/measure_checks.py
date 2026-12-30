@@ -208,7 +208,7 @@ def _hourly_plans(coordination, start, end, devices, days) -> pd.DataFrame:
     if not mi.present(coordination) or 'Pattern' not in table_columns(coordination):
         return empty
     plans = mi._rollup(coordination, f"CAST(DeviceId AS VARCHAR) AS DeviceId, {mi.HOUR} AS hr, "
-                       "CAST(mode(Pattern) AS DOUBLE) AS pat", '1, 2', start, end, devices, days)
+                       "CAST(mode(Pattern ORDER BY Pattern) AS DOUBLE) AS pat", '1, 2', start, end, devices, days)
     return plans if not plans.empty else empty
 
 
@@ -229,26 +229,27 @@ def _other_phase_faults(faults: Optional[pd.DataFrame], device, phase, day, hour
     return sorted(p for p, m in minutes.items() if m >= STEP_OTHER_FAULT_MINUTES)
 
 
-def _previous_day_of_kind(day):
-    """The last day of the same kind before day, holidays skipped, inside STEP_LOOKBACK_DAYS; None without one."""
+def _previous_day_of_kind(day, weeks=mi.HOLIDAY_WEEKS):
+    """The last day of the same kind before day, days_left_out skipped, inside STEP_LOOKBACK_DAYS; None without one."""
     start = day - pd.Timedelta(days=STEP_LOOKBACK_DAYS)
-    off = set(mi.holidays(start, day))
+    off = set(mi.days_left_out(start, day, weeks))
     earlier = [d for d in pd.date_range(start, day - pd.Timedelta(days=1)) if mi.day_kind(d) == mi.day_kind(day)
                and d.date() not in off]
     return earlier[-1] if earlier else None
 
 
-def _confirmed_rise_day(approach_delay, arrival_on_green, day, faults, platoon_ratio, devices, coordination) -> pd.DataFrame:
+def _confirmed_rise_day(approach_delay, arrival_on_green, day, faults, platoon_ratio, devices, coordination,
+                        weeks=mi.HOLIDAY_WEEKS) -> pd.DataFrame:
     """delay_rise_alerts for one judged day with STEP_CONFIRM_NEXT_DAY: the rises of the previous day of the kind that
     held on this day (delay per vehicle in the same hours still STEP_MIN_RISE_SECONDS and STEP_MIN_RISE_SHARE over the
     usual, in half or more of those hours with data). Dated this day."""
-    if day.date() in mi.holidays(day, day):
+    if mi.in_holiday_weeks(day, weeks) or day.date() in mi.holidays(day, day):
         return _empty()
-    before = _previous_day_of_kind(day)
+    before = _previous_day_of_kind(day, weeks)
     if before is None:
         return _empty()
     return _delay_rise_day(approach_delay, arrival_on_green, before, faults, platoon_ratio, devices, coordination,
-                           confirm_on=day)
+                           confirm_on=day, weeks=weeks)
 
 
 def _still_risen(found: pd.DataFrame, approach_delay, arrival_on_green, day, faults) -> pd.Series:
@@ -276,14 +277,14 @@ def _still_risen(found: pd.DataFrame, approach_delay, arrival_on_green, day, fau
 
 
 def _delay_rise_day(approach_delay, arrival_on_green, day, faults, platoon_ratio, devices, coordination,
-                    confirm_on=None) -> pd.DataFrame:
+                    confirm_on=None, weeks=mi.HOLIDAY_WEEKS) -> pd.DataFrame:
     """delay_rise_alerts for one judged day. confirm_on: a later day the rise must still hold on (the alert is then
     dated that day and says so)."""
-    if day.date() in mi.holidays(day, day):
+    if mi.in_holiday_weeks(day, weeks) or day.date() in mi.holidays(day, day):
         return _empty()
     start, end = day - pd.Timedelta(days=STEP_LOOKBACK_DAYS), day + pd.Timedelta(days=1)
     kind = mi.day_kind(day)
-    off = set(mi.holidays(start, end))
+    off = set(mi.days_left_out(start, end, weeks))
     candidates = [d for d in pd.date_range(start, day - pd.Timedelta(days=1)) if mi.day_kind(d) == kind and d.date() not in off]
     baseline = candidates[-STEP_MAX_BASELINE_DAYS:]
     if len(baseline) < STEP_MIN_BASELINE_DAYS:
@@ -389,17 +390,18 @@ def _delay_rise_day(approach_delay, arrival_on_green, day, faults, platoon_ratio
 
 def delay_rise_alerts(approach_delay, arrival_on_green, report_day, faults: Optional[pd.DataFrame] = None,
                       platoon_ratio=None, devices: Optional[list] = None, coordination=None,
-                      check_days: int = 1, confirm: bool = STEP_CONFIRM_NEXT_DAY) -> pd.DataFrame:
+                      check_days: int = 1, confirm: bool = STEP_CONFIRM_NEXT_DAY, weeks=mi.HOLIDAY_WEEKS) -> pd.DataFrame:
     """One row per phase whose delay per vehicle rose suddenly on one of the check_days days ending on report_day, on
     its latest such day (ALERT_COLUMNS; Hours the flagged hours, Value and Usual the delay per vehicle in them on the day
     and on the earlier days). confirm: a rise alerts only once the next day of the same kind still has it (the alert is
     dated that day; Hours, Value and Usual stay the rise's). coordination: coordination_agg with Pattern, for the
-    same-plan rule (without it every earlier hour counts). Empty without the two tables, on holidays, or without enough
-    earlier days of the kind."""
+    same-plan rule (without it every earlier hour counts). weeks: the holiday weeks, whose weekdays are left out and
+    which tell nothing, here and in the trend and change checks (measure_inputs.days_left_out). Empty without the two
+    tables, on holidays, or without enough earlier days of the kind."""
     if report_day is None or not (mi.present(approach_delay) and mi.present(arrival_on_green)):
         return _empty()
     judge = _confirmed_rise_day if confirm else _delay_rise_day
-    return _latest_per_phase([judge(approach_delay, arrival_on_green, day, faults, platoon_ratio, devices, coordination)
+    return _latest_per_phase([judge(approach_delay, arrival_on_green, day, faults, platoon_ratio, devices, coordination, weeks=weeks)
                               for day in judged_days(report_day, check_days)], report_day)
 
 
@@ -433,8 +435,8 @@ def _coordinated_hours(coordination, start, end, devices) -> pd.DataFrame:
     empty = pd.DataFrame({'DeviceId': pd.Series(dtype=str), 'hr': pd.Series(dtype='datetime64[us]')})
     if not mi.present(coordination) or not {'Pattern', 'CycleLength'} <= set(table_columns(coordination)):
         return empty
-    hours = mi._rollup(coordination, f"CAST(DeviceId AS VARCHAR) AS DeviceId, {mi.HOUR} AS hr, mode(Pattern) AS pat, "
-                       "mode(CycleLength) AS cyc", '1, 2', start, end, devices)
+    hours = mi._rollup(coordination, f"CAST(DeviceId AS VARCHAR) AS DeviceId, {mi.HOUR} AS hr, mode(Pattern ORDER BY Pattern) AS pat, "
+                       "mode(CycleLength ORDER BY CycleLength) AS cyc", '1, 2', start, end, devices)
     if hours.empty:
         return empty
     hours = hours[(pd.to_numeric(hours['cyc']).fillna(0) > 0) & ~pd.to_numeric(hours['pat']).isin(FREE_PATTERNS)]
@@ -473,7 +475,7 @@ def _trend_kind(day) -> str:
 
 def trend_alerts(kind: str, table, report_day, faults: Optional[pd.DataFrame] = None, thresholds: Optional[dict] = None,
                  history_days: int = TREND_HISTORY_DAYS, recency_days: int = 0, devices: Optional[list] = None,
-                 check_days: int = 1, coordination=None) -> pd.DataFrame:
+                 check_days: int = 1, coordination=None, weeks=mi.HOLIDAY_WEEKS) -> pd.DataFrame:
     """Phases whose split failures rose (kind SPLIT_FAIL_TREND, table split_failures) or whose platoon ratio fell (kind
     PLATOON_TREND, table platoon_ratio) on one of the judged days (check_days, or recency_days + 1, ending on report_day),
     on their latest such day: ALERT_COLUMNS, Value the day's value (one day) or the recent days' average (several days),
@@ -484,7 +486,7 @@ def trend_alerts(kind: str, table, report_day, faults: Optional[pd.DataFrame] = 
         return _empty()
     report = pd.Timestamp(report_day).normalize()
     judged = [d for d in judged_days(report, max(int(check_days), int(recency_days) + 1))
-              if d.date() not in mi.holidays(d, d)]
+              if not mi.in_holiday_weeks(d, weeks) and d.date() not in mi.holidays(d, d)]
     if not judged:
         return _empty()
     start, end = judged[0] - pd.Timedelta(days=history_days - 1), report + pd.Timedelta(days=1)
@@ -495,7 +497,7 @@ def trend_alerts(kind: str, table, report_day, faults: Optional[pd.DataFrame] = 
     if daily.empty:
         return _empty()
     column = SPLIT_FAIL_COLUMN if split else PLATOON_FALL_COLUMN
-    off = set(mi.holidays(start, end))
+    off = set(mi.days_left_out(start, end, weeks))
     daily = daily.assign(Date=pd.to_datetime(daily['Date']).astype('datetime64[us]'), Phase=daily['Phase'].astype(int),
                          DeviceId=daily['DeviceId'].astype(str))
     daily = daily[(daily['Volume'] >= limits['min_volume']) & ~daily['Date'].dt.date.isin(off)]
@@ -580,12 +582,13 @@ def _change_lag_days() -> int:
     return CHANGE_WINDOW_DAYS // 2 + CHANGE_MIN_SEPARATION_DAYS - 1
 
 
-def _change_days(report_day, check_days) -> tuple:
+def _change_days(report_day, check_days, weeks=mi.HOLIDAY_WEEKS) -> tuple:
     """({change day: the judged day that tells it}, start, end of the days to read): a week more than the week before, so
-    a holiday or a missing day at the start does not leave the change unscored."""
+    a holiday or a missing day at the start does not leave the change unscored. Nothing is told in the holiday weeks."""
     lag, half = _change_lag_days(), CHANGE_WINDOW_DAYS // 2
-    changes = {d - pd.Timedelta(days=lag): d for d in judged_days(report_day, check_days)}
-    return changes, min(changes) - pd.Timedelta(days=half + 7), pd.Timestamp(report_day).normalize() + pd.Timedelta(days=1)
+    judged = judged_days(report_day, check_days)
+    changes = {d - pd.Timedelta(days=lag): d for d in judged if not mi.in_holiday_weeks(d, weeks)}
+    return changes, judged[0] - pd.Timedelta(days=lag) - pd.Timedelta(days=half + 7), pd.Timestamp(report_day).normalize() + pd.Timedelta(days=1)
 
 
 # A lasting change is still on (hide_resolved_issues) when the latest day of data is at least this share of the way from the
@@ -635,7 +638,8 @@ def _lasting_changes(daily: pd.DataFrame, groups: list, changes: dict, threshold
 
 
 def split_failure_change_alerts(split_failures, report_day, faults: Optional[pd.DataFrame] = None,
-                                devices: Optional[list] = None, check_days: int = 1, still_on: bool = False) -> pd.DataFrame:
+                                devices: Optional[list] = None, check_days: int = 1, still_on: bool = False,
+                                weeks=mi.HOLIDAY_WEEKS) -> pd.DataFrame:
     """Phases whose share of failed cycles stepped up and stayed up (traffic_anomaly.changepoint on one value per phase
     and day): ALERT_COLUMNS, Date the judged day that tells it, Value the share in the week after the change and Usual
     the week before. A change on day D is told on D + _change_lag_days(). Each day's value leaves out the hours a stop-bar
@@ -643,7 +647,9 @@ def split_failure_change_alerts(split_failures, report_day, faults: Optional[pd.
     CHANGE_MIN_CYCLES cycles and days its zones fail overnight (TREND_NIGHT_SPLIT_FAIL_SHARE)."""
     if report_day is None or not mi.present(split_failures):
         return _empty()
-    changes, start, end = _change_days(report_day, check_days)
+    changes, start, end = _change_days(report_day, check_days, weeks)
+    if not changes:
+        return _empty()
     hours = mi.hourly_split_failures(split_failures, start, end, devices)
     if hours.empty:
         return _empty()
@@ -663,7 +669,7 @@ def split_failure_change_alerts(split_failures, report_day, faults: Optional[pd.
         """).df()
     finally:
         con.close()
-    off = set(mi.holidays(start, end))
+    off = set(mi.days_left_out(start, end, weeks))
     daily = daily.assign(DeviceId=daily['DeviceId'].astype(str), Phase=daily['Phase'].astype(int),
                          Date=pd.to_datetime(daily['Date']).astype('datetime64[us]'))
     daily = daily[~daily['Date'].dt.date.isin(off)]
@@ -685,7 +691,8 @@ def split_failure_change_alerts(split_failures, report_day, faults: Optional[pd.
 
 
 def delay_change_alerts(approach_delay, arrival_on_green, report_day, faults: Optional[pd.DataFrame] = None,
-                        devices: Optional[list] = None, check_days: int = 1, still_on: bool = False) -> pd.DataFrame:
+                        devices: Optional[list] = None, check_days: int = 1, still_on: bool = False,
+                        weeks=mi.HOLIDAY_WEEKS) -> pd.DataFrame:
     """Phases whose delay per vehicle stepped up in a period of the day (DELAY_CHANGE_PERIODS) and stayed up, as
     split_failure_change_alerts: one value per phase, period and day (hours an advance zone of the phase faulted left
     out, the rest kept; the period counts with DELAY_CHANGE_MIN_VEHICLES and half its vehicles left), holidays out,
@@ -695,7 +702,9 @@ def delay_change_alerts(approach_delay, arrival_on_green, report_day, faults: Op
     2C007 and 11020 (real), not 01050 (one afternoon); 10 signals in 7 days of changes, the 5 reviewed all real."""
     if report_day is None or not (mi.present(approach_delay) and mi.present(arrival_on_green)):
         return _empty()
-    changes, start, end = _change_days(report_day, check_days)
+    changes, start, end = _change_days(report_day, check_days, weeks)
+    if not changes:
+        return _empty()
     hours = mi.hourly_delay(approach_delay, arrival_on_green, start, end, devices)
     if hours.empty:
         return _empty()
@@ -714,7 +723,7 @@ def delay_change_alerts(approach_delay, arrival_on_green, report_day, faults: Op
         """).df()
     finally:
         con.close()
-    off = set(mi.holidays(start, end))
+    off = set(mi.days_left_out(start, end, weeks))
     daily = daily.assign(DeviceId=daily['DeviceId'].astype(str), Phase=daily['Phase'].astype(int),
                          Period=daily['Period'].astype(int), Date=pd.to_datetime(daily['Date']).astype('datetime64[us]'))
     daily = daily[~daily['Date'].dt.date.isin(off)]
@@ -741,7 +750,8 @@ def delay_change_alerts(approach_delay, arrival_on_green, report_day, faults: Op
 
 
 def platoon_change_alerts(platoon_ratio, report_day, faults: Optional[pd.DataFrame] = None, coordination=None,
-                          devices: Optional[list] = None, check_days: int = 1, still_on: bool = False) -> pd.DataFrame:
+                          devices: Optional[list] = None, check_days: int = 1, still_on: bool = False,
+                          weeks=mi.HOLIDAY_WEEKS) -> pd.DataFrame:
     """Phases whose platoon ratio fell and stayed down, as split_failure_change_alerts: one value per phase and day from
     its coordinated hours only (coordination_agg; none without it) from PLATOON_FROM, hours an advance zone faulted left
     out, the day counting with PLATOON_CHANGE_MIN_HOURS such hours and PLATOON_CHANGE_MIN_ARRIVALS arrivals (a signal
@@ -750,7 +760,9 @@ def platoon_change_alerts(platoon_ratio, report_day, faults: Optional[pd.DataFra
     arriving on green is not a problem to tell. Quiet until a week before and a week after PLATOON_FROM exist."""
     if report_day is None or not mi.present(platoon_ratio):
         return _empty()
-    changes, start, end = _change_days(report_day, check_days)
+    changes, start, end = _change_days(report_day, check_days, weeks)
+    if not changes:
+        return _empty()
     start = max(start, PLATOON_FROM)
     if start >= end:
         return _empty()
@@ -773,7 +785,7 @@ def platoon_change_alerts(platoon_ratio, report_day, faults: Optional[pd.DataFra
         """).df()
     finally:
         con.close()
-    off = set(mi.holidays(start, end))
+    off = set(mi.days_left_out(start, end, weeks))
     daily = daily.assign(DeviceId=daily['DeviceId'].astype(str), Phase=daily['Phase'].astype(int),
                          Date=pd.to_datetime(daily['Date']).astype('datetime64[us]'))
     daily = daily[~daily['Date'].dt.date.isin(off) & daily['v'].notna()]

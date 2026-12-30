@@ -265,7 +265,7 @@ def _load_states(con, coordination, start, end) -> None:
         CREATE TEMP TABLE st AS
         WITH u AS (
             SELECT DeviceId, Pattern, avg(CAST(CycleLength > 0 AS INTEGER)) AS share,
-                   mode(CycleLength) FILTER (CycleLength > 0) AS usual
+                   mode(CycleLength ORDER BY CycleLength) FILTER (CycleLength > 0) AS usual
             FROM raw WHERE Pattern NOT IN ({PATTERN_UNKNOWN}, {PATTERN_FREE}, {PATTERN_FLASH}) GROUP BY ALL
         ), s AS (
             SELECT r.DeviceId, r.ts, CASE
@@ -527,7 +527,7 @@ def _judge(con) -> None:
     """Temp tables j (each signal's judged bins against its neighbours' consensus) and chosen (its recent days)."""
     con.execute("""
         CREATE TEMP TABLE nk AS
-        SELECT p.DeviceId, s.ts, s.CycleKey, count(*) AS n, mode(s.State) AS State
+        SELECT p.DeviceId, s.ts, s.CycleKey, count(*) AS n, mode(s.State ORDER BY s.State) AS State
         FROM nb p JOIN st s ON s.DeviceId = p.NextDeviceId GROUP BY ALL
     """)
     con.execute(f"""
@@ -888,7 +888,7 @@ def preempt_clock_offsets(calls: pd.DataFrame, signals: Optional[pd.DataFrame], 
                           max_miles: float = CLOCK_MAX_MILES) -> dict:
     """Signals whose clock is off against their neighbours', from emergency vehicle preempt calls.
 
-    calls: preempt calls (DeviceId, StartTime, and Class when known; bus and rail calls are left out: a train's travel
+    calls: preempt calls (DeviceId, StartTime, and Class when known; bus and rail calls are left out: rail travel
     between crossings looks like an offset of minutes). An offset c means the signal stamps events c seconds after true
     time (positive: its clock is fast). Returns a dict: 'offsets' (CLOCK_COLUMNS; ClockChange is the clock change it
     missed, -1 fall back or +1 spring forward, else 0), 'calls' (for each signal found, its calls that lined up with a

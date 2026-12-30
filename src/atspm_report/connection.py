@@ -23,6 +23,7 @@ import json
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, Optional
 
+import duckdb
 import numpy as np
 import pandas as pd
 
@@ -30,7 +31,7 @@ from .alarm_processing import ALARM_EVENT_CLASSES, ALARM_HISTORY_DAYS, FLASH_EVE
 from .atspm_detector_health import PED, VEHICLE
 from . import dead_detectors
 from . import controller_event_checks, coordination_holding
-from .detector_triage import usual_detector_counts
+from .detector_triage import usual_detector_counts, weekend_dates
 from .preempt_processing import PREEMPT_HISTORY_DAYS
 from . import today as today_check
 
@@ -75,6 +76,11 @@ PED_PRESS_EVENT_ID = 90
 # longer than that is not carried), and its phase's normal days are read from dead_detectors.NORMAL_DAYS before it.
 DEAD_DETECTOR_LOOKBACK_DAYS = 90
 JUDGED_COLUMNS = ['DeviceId', 'DetectorType', 'Detector']
+
+
+def _preempt_event_ids(settings) -> tuple:
+    """PREEMPT_EVENT_IDS, with max presence exceeded (110) when the Timed Out check is on."""
+    return PREEMPT_EVENT_IDS + ((110,) if settings.get('preempt_timed_out_enabled') else ())
 
 
 def _midnight(day) -> datetime:
@@ -177,7 +183,7 @@ def load_inputs(con, report_date, *, signals: pd.DataFrame, config: Optional[dic
              'ORDER BY StartTime', [report_day, report_end, history_start, report_day, *TIMELINE_HISTORY_CLASSES], timezone)
     data['preempt_events'] = _frame(
         con, f'SELECT DeviceId, TimeStamp, EventId, Parameter FROM "{t["raw_events"]}" WHERE TimeStamp >= ? AND TimeStamp < ? '
-             f'AND EventId IN ({", ".join(str(e) for e in PREEMPT_EVENT_IDS)}) ORDER BY TimeStamp',
+             f'AND EventId IN ({", ".join(str(e) for e in _preempt_event_ids(settings))}) ORDER BY TimeStamp',
         [history_start, report_end], timezone)
     data['device_days'] = _frame(
         con, f'SELECT DeviceId, CAST(TimeStamp AS DATE) AS Date FROM "{t["has_data"]}" WHERE TimeStamp >= ? AND TimeStamp < ? '
@@ -186,16 +192,26 @@ def load_inputs(con, report_date, *, signals: pd.DataFrame, config: Optional[dic
     if not today_so_far:    # its days are atspm-detector's whole-day checks
         data.update(_detector_health_inputs(con, t, report_end, detector_health_days, detector_config, timezone,
                                             carry_dead=bool(settings.get('carry_dead_detectors'))))
-    for name, query in {
-        'split_failures': f'SELECT TimeStamp, DeviceId, Phase, Split_Failure, Cycles, Green_Time, Green_Occupancy, Red_Occupancy FROM "{t["split_failures"]}"',
-        'arrival_on_green': f'SELECT TimeStamp, DeviceId, Phase, Total_Actuations, Percent_AOG FROM "{t["platoon_ratio"]}"',
-        'platoon_ratio': f'SELECT TimeStamp, DeviceId, Phase, Total_Actuations, Green_Actuations, Green_Seconds FROM "{t["platoon_ratio"]}"',
-        'approach_delay': f'SELECT TimeStamp, DeviceId, Phase, Delay_Seconds, Queued_Delay_Seconds, Queue_Delay_Seconds FROM "{t["approach_delay"]}"',
+        findings = data.get('atspm_detector_findings')
+        if settings.get('detector_triage_enabled') and findings is not None and not findings.empty:
+            data['weekend_history'] = _weekend_history(con, t, findings, start, skip_start, report_end, detector_health_days,
+                                                       int(settings['weekend_history_days']), timezone)
+    for name, (table, wanted) in {
+        'split_failures': (t['split_failures'], ['Green_Time', 'Split_Failure', 'Cycles', 'Green_Occupancy', 'Red_Occupancy']),
+        'arrival_on_green': (t['platoon_ratio'], ['Total_Actuations', 'Percent_AOG']),
+        'platoon_ratio': (t['platoon_ratio'], ['Total_Actuations', 'Green_Actuations', 'Green_Seconds']),
+        # Queue_Delay_Seconds only with atspm's queue model (queue_model=True)
+        'approach_delay': (t['approach_delay'], ['Delay_Seconds', 'Queued_Delay_Seconds', 'Queue_Delay_Seconds']),
     }.items():
-        try:    # relations: generate() filters them to the signals and days it needs before reading
-            data[name] = con.sql(f"{query} WHERE TimeStamp >= $start AND TimeStamp < $end", params={'start': start, 'end': end})
-        except Exception:
-            data[name] = None
+        try:
+            have = set(con.sql(f'SELECT * FROM "{table}"').columns)
+        except duckdb.CatalogException:     # no such table: the checks that read it are left out
+            continue
+        # every measure column the table has, so a check that needs one missing says so itself (Timing Insights raises)
+        columns = ', '.join(['TimeStamp', 'DeviceId', 'Phase', *(c for c in wanted if c in have)])
+        # relations: generate() filters them to the signals and days it needs before reading
+        data[name] = con.sql(f'SELECT {columns} FROM "{table}" WHERE TimeStamp >= $start AND TimeStamp < $end',
+                             params={'start': start, 'end': end})
     events = _controller_events(con, t['raw_events'], settings, report_day, report_end, end)
     if events is not None:
         data['controller_events'] = events
@@ -243,7 +259,7 @@ def _detector_health_inputs(con, t, report_end, days, detector_config, timezone,
         )
         SELECT f.DeviceId, f.DetectorType, f.Detector, f."Start", f."End", f.Label, f.Confidence, f.Detail
         FROM "{t["detector_health_findings"]}" f JOIN checks c ON c.DeviceId = f.DeviceId AND c.checked = f.TimeStamp
-        WHERE f.Detector IS NOT NULL
+        WHERE f.Detector IS NOT NULL OR f.Label = 'detection replaced'
         ORDER BY f.DeviceId, f.DetectorType, f.Detector, f."Start"
     ''', [report_day, report_end], timezone)
     checked = _frame(con, f'SELECT DISTINCT DeviceId FROM "{t["detector_health_findings"]}" WHERE TimeStamp > ? AND TimeStamp <= ?',
@@ -276,6 +292,26 @@ def _detector_health_inputs(con, t, report_end, days, detector_config, timezone,
         out['dead_detector_inputs'] = _dead_detector_inputs(con, t, ids, window_start, report_end, out['atspm_detector_status'],
                                                             out.get('atspm_detector_config'), timezone)
     return {key: value for key, value in out.items() if value is not None}
+
+
+def _weekend_history(con, t, findings, start, wait_start, report_end, days, history_days, timezone) -> Optional[Dict[str, Any]]:
+    """generate()'s weekend_history: the weekend days and holidays from history_days before the health window to the first day of
+    the terminations (start) and phase waits (wait_start), of the signals with a finding. None when the window has no weekend day
+    or holiday, or none are stored."""
+    dates = weekend_dates(report_end - timedelta(days=days), report_end, history_days)
+    if not dates:
+        return None
+    ids = sorted({int(d) for d in findings['DeviceId']})
+    marks, day_marks = ', '.join('?' * len(ids)), ', '.join('?' * len(dates))
+    out = {name: _frame(con, f'SELECT {columns} FROM "{t[table]}" WHERE TimeStamp >= ? AND TimeStamp < ? '
+                             f'AND CAST(TimeStamp AS DATE) IN ({day_marks}) AND DeviceId IN ({marks})',
+                        [_midnight(dates[0]), until, *dates, *ids], timezone)
+           for name, table, columns, until in (
+               ('terminations', 'terminations', 'TimeStamp, DeviceId, Phase, PerformanceMeasure, Total', start),
+               ('has_data', 'has_data', 'TimeStamp, DeviceId', start),
+               ('pedestrian', 'ped', 'TimeStamp, DeviceId, Phase, PedServices, PedActuation', start),
+               ('phase_wait', 'phase_wait', 'TimeStamp, DeviceId, Phase, AvgPhaseWait', wait_start))}
+    return {name: frame for name, frame in out.items() if frame is not None} or None
 
 
 def _judged(counts, presses) -> pd.DataFrame:

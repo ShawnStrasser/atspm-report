@@ -26,7 +26,7 @@ often stays logged for hours while the signal is in step.
 * (a) Not holding coordination, per pattern: steady cycles (10+ min after a plan change; 36+ over 1 h+) out of step on
   20 %+ (urgent at 33 %+: at least one cycle in three). Cause: a non-coordinated phase served its walk and ran past its
   programmed split (+2 s) in the cycle or the two before (no inference: served its walk in the cycle) on 50 %+ of the
-  out-of-step cycles (10+) and 1.5x as often as before in-step cycles ('walk', named phase), else a preempt (102) or TSP
+  out-of-step cycles (10+) and 1.5x as often as before in-step cycles ('oversized ped', named phase), else a preempt (102) or TSP
   check-in (112) there on 50 %+ of them.
 * (b) Slow transition: after a change into a coordinated plan, 10+ min (urgent at 30+) until the first 3 in-step cycles
   in a row. Not reported for a pattern already reported under (a). StillOutAtEnd: no 3 in-step cycles in a row before
@@ -43,11 +43,18 @@ from .duckdb_utils import query_table
 CONFIG_SWITCH = 'coordination_holding_enabled'
 CATEGORY = 'Coordination'
 NOT_HOLDING, SLOW_TRANSITION = 'not holding coordination', 'slow transition'
+# The cause named when a side phase's walk runs past its split (user, 2026-12-10).
+OVERSIZED_PED = 'oversized ped'
 URGENT, REVIEW = 'urgent', 'review'
 PLAN_EVENT_IDS = tuple(range(131, 150))
 EVENT_IDS = (1, 8, 11, 21, 102, 112) + PLAN_EVENT_IDS + (150, 152, 316, 318, 320)
 # The plan events read before the report day, so the plan running at midnight is known.
 PLAN_LEAD_DAYS = 1
+# walk_every_cycle (on since 2026-12-10, user; found 2026-12-09, 2B085 OR213 at Sunnyside/Harmony): a walk that runs past its split
+# nearly every cycle is the cause even when the few in-step cycles had it too (the 1.5x test above cannot see it): on
+# WALK_EVERY_CYCLE_SHARE of the out-of-step cycles, of a pattern out of step on WALK_EVERY_CYCLE_MIN_OUT of its cycles.
+WALK_EVERY_CYCLE_SHARE = 0.75
+WALK_EVERY_CYCLE_MIN_OUT = 0.33
 # At most this many rows a signal.
 MAX_ROWS = 20
 
@@ -214,7 +221,8 @@ wstat AS (  -- cycles with a walk that ran past the split (without the inference
   WHERE w.overrun OR NOT s.anch GROUP BY 1, 2, 3),
 wbest AS (
   SELECT *, n_out_walk / n_out AS share_out FROM wstat
-  WHERE n_out_walk >= 10 AND n_out_walk >= 0.5 * n_out AND n_out_walk / n_out >= 1.5 * COALESCE(n_in_walk / NULLIF(n_in, 0), 0)
+  WHERE n_out_walk >= 10 AND n_out_walk >= 0.5 * n_out AND (n_out_walk / n_out >= 1.5 * COALESCE(n_in_walk / NULLIF(n_in, 0), 0)
+        {walk_every_cycle})
   QUALIFY ROW_NUMBER() OVER (PARTITION BY d, pattern ORDER BY n_out_walk DESC, wph) = 1),
 pstat AS (
   SELECT s.d, s.pattern, p.kind, COUNT(DISTINCT s.ts) FILTER (WHERE s.is_out) / ANY_VALUE(o.cycles - o.n_in) AS share_out
@@ -227,7 +235,7 @@ a_rows AS (
   SELECT o.d, CASE WHEN o.pct_cycles_out >= 33 THEN 'problem' ELSE 'worth a look' END AS severity,
          'not holding coordination' AS issue, o.pattern, o.cycle_s, o.example_time, o.example_end,
          o.pct_cycles_out AS pct_off_cycles, o.cycles, o.episodes, o.method,
-         CASE WHEN w.wph IS NOT NULL THEN 'walk' ELSE p.kind END AS cause, w.wph AS walk_phase,
+         CASE WHEN w.wph IS NOT NULL THEN 'oversized ped' ELSE p.kind END AS cause, w.wph AS walk_phase,
          ROUND(100 * COALESCE(w.share_out, p.share_out), 0) AS pct_off_with_cause,
          ROUND(100 * w.n_in_walk / NULLIF(w.n_in, 0), 0) AS pct_in_step_with_cause,
          NULL::DOUBLE AS minutes, NULL::BOOLEAN AS still_out_at_end
@@ -260,10 +268,12 @@ ORDER BY d, CASE severity WHEN 'problem' THEN 0 ELSE 1 END, example_time
 """
 
 
-def holding_sql(start, end, lead=None) -> str:
+def holding_sql(start, end, lead=None, walk_every_cycle: bool = False) -> str:
     """The query over the table raw for [start, end), with the plan events from lead (default: start)."""
+    every = (f"OR (n_out_walk / n_out >= {WALK_EVERY_CYCLE_SHARE} AND n_out / (n_out + n_in) >= {WALK_EVERY_CYCLE_MIN_OUT})"
+             if walk_every_cycle else '')
     return HOLDING_SQL.format(ids=', '.join(str(i) for i in EVENT_IDS), start=sql_time(start), end=sql_time(end),
-                              lead=sql_time(lead if lead is not None else start), max_rows=MAX_ROWS)
+                              lead=sql_time(lead if lead is not None else start), max_rows=MAX_ROWS, walk_every_cycle=every)
 
 
 def _at(value) -> str:
@@ -280,7 +290,9 @@ def _minutes(value) -> str:
 
 
 def finding_text(row) -> str:
-    """What one finding tells, facts only."""
+    """What one finding tells: facts, and for an oversized ped that keeps the signal out of step its fix in the user's
+    words (2026-12-10: a long walk alone may be intentional; one that keeps the signal in transition should be covered by
+    the split)."""
     if row['Issue'] == SLOW_TRANSITION:
         if row['StillOutAtEnd']:
             return (f"Pattern {int(row['Pattern'])} was not back in step within {_minutes(row['Minutes'])} of the change at "
@@ -288,8 +300,9 @@ def finding_text(row) -> str:
         return f"Pattern {int(row['Pattern'])} took {_num(row['Minutes'])} minutes to get back in step after the change at {_at(row['Start'])}."
     cycle = f"pattern {int(row['Pattern'])} ({_num(row['CycleSeconds'])} s cycle)"
     out = f"out of step on {_num(row['PctOutOfStep'])}% of cycles from {_at(row['Start'])}"
-    if row['Cause'] == 'walk' and pd.notna(row['WalkPhase']):
-        return f"The phase {int(row['WalkPhase'])} walk runs past its split and keeps the signal out of step: {cycle} was {out}."
+    if row['Cause'] == OVERSIZED_PED and pd.notna(row['WalkPhase']):
+        return ("Frequent oversized ped services, consider covering the ped with splits to keep coordination in step. "
+                f"The phase {int(row['WalkPhase'])} ped runs past its split: {cycle} was {out}.")
     text = f"{cycle[0].upper()}{cycle[1:]} was {out}"
     if row['Cause'] in ('preempt', 'TSP') and pd.notna(row['PctOutWithCause']):
         kind = 'a preempt' if row['Cause'] == 'preempt' else 'a transit priority check-in'
@@ -299,14 +312,17 @@ def finding_text(row) -> str:
     return f"{text}."
 
 
-def holding_findings(controller_events, report_day, plan_lead_days: int = PLAN_LEAD_DAYS) -> pd.DataFrame:
+def holding_findings(controller_events, report_day, plan_lead_days: int = PLAN_LEAD_DAYS,
+                     walk_every_cycle: bool = False) -> pd.DataFrame:
     """Each signal's coordination holding findings of the report day (COLUMNS), every signal in one query.
     controller_events: a DataFrame or DuckDB relation (DeviceId, TimeStamp, EventId, Parameter) with EVENT_IDS over the
-    report day, and the plan events (131-149) of the plan_lead_days before it where there are any."""
+    report day, and the plan events (131-149) of the plan_lead_days before it where there are any. walk_every_cycle: see
+    WALK_EVERY_CYCLE_SHARE."""
     if controller_events is None:
         return pd.DataFrame(columns=COLUMNS)
     start = pd.Timestamp(report_day).normalize()
-    rows = query_table(controller_events, holding_sql(start, start + pd.Timedelta(days=1), start - pd.Timedelta(days=plan_lead_days)))
+    rows = query_table(controller_events, holding_sql(start, start + pd.Timedelta(days=1), start - pd.Timedelta(days=plan_lead_days),
+                                                      walk_every_cycle), copy=True)
     if rows.empty:
         return pd.DataFrame(columns=COLUMNS)
     out = pd.DataFrame({

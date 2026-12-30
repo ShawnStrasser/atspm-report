@@ -392,7 +392,8 @@ def test_history_follows_each_table_s_own_limit_and_ranks_ped_with_the_detectors
     ranked = attach_triage(alerts, _ranked(_lost('B', 3, kind='Ped'), _harm('A', 1), _below('B', 1)))
     regions_one = SIGNALS.assign(Region='Region 1')
     listed = listed_alerts(ranked, regions_one, 10, limits={'detector_faults': 1, 'lane_closure': 1})
-    assert sorted(zip(listed['DeviceId'], listed['DetectorType'], listed['Detector'])) == [('A', 'Vehicle', 8), ('B', 'Ped', 3), ('B', 'Vehicle', 1)]
+    assert sorted(zip(listed['DeviceId'], listed['DetectorType'], listed['Detector'])) == [
+        ('A', 'Vehicle', 8), ('B', 'Ped', 3), ('B', 'Vehicle', 1), ('B', 'Vehicle', 8)]    # every closure, also past the limit
 
 
 def test_merged_signal_cell_never_takes_a_whole_page():

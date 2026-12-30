@@ -10,8 +10,10 @@ from reportlab.platypus import Table, TableStyle, Paragraph, Image, Spacer
 from reportlab.lib.units import inch
 from reportlab.pdfbase.pdfmetrics import stringWidth
 
+from .alarm_processing import FLASH_DAY_MIN_SECONDS, POWER_OUTAGE_ALARM
 from .atspm_detector_health import PED, VEHICLE, affects_operations, common_failure_words, health_table_order, signal_wide_rows
-from .preempt_cascade import bus_calls_text
+from .preempt_cascade import bus_calls_text, direction_label
+from .data_processing import OUTAGE_HOUR_SHARE
 from .health_story import detector_label, health_story
 
 # Ongoing-issue rows arrive carrying the date their current run of repeats started.
@@ -794,8 +796,6 @@ def create_reportlab_table(df, title, styles, total_count=None, max_rows=10, inc
 # Missing hours told by time in a table cell; the rest are counted.
 MISSING_SPANS_SHOWN = 3
 MISSING_HOURLY_HEADER = 'Missing by Hour (7d)'
-# An hour a system outage was out: its regions averaged this share missing or more, the daily check's limit.
-OUTAGE_HOUR_SHARE = 0.3
 
 
 def _hour_spans(hours):
@@ -1287,7 +1287,11 @@ def prepare_overlap_dual_indications_table(
     result['Start'] = result['ConflictStart'].apply(_format_timestamp)
     result['Duration'] = result['DurationSeconds'].apply(lambda value: f'{float(value):.1f}s')
 
-    return result[['Signal', 'Phase', 'Overlap', 'Start', 'Duration']], total_alerts_count
+    columns = ['Signal', 'Phase', 'Overlap', 'Start', 'Duration']
+    if 'Note' in result.columns and result['Note'].fillna('').ne('').any():
+        result['Note'] = result['Note'].fillna('')
+        columns.append('Note')
+    return result[columns], total_alerts_count
 
 
 def _format_timestamp(value):
@@ -1303,23 +1307,72 @@ def _format_timestamp(value):
     )
 
 
+FLASH_TIME_COLUMN = 'In Flash That Day'
+# Signals named in a power outage's row; the rest are counted.
+OUTAGE_SIGNALS_NAMED = 10
+
+
+def _flash_time_text(seconds, still_in_flash):
+    """'3 h 50 min', '25 min' or '45 s', with ', still in flash' when it had not ended; '' for an alarm that is no flash."""
+    if pd.isna(seconds):
+        return ''
+    minutes = round(seconds / 60)
+    if seconds < 60:
+        text = f"{int(seconds)} s" if seconds >= 1 else 'under 1 s'
+    else:
+        text = ' '.join(part for part in (f"{minutes // 60} h" if minutes >= 60 else '',
+                                          f"{minutes % 60} min" if minutes % 60 else '') if part)
+    return text + (', still in flash' if still_in_flash else '')
+
+
+def _day_time(value):
+    """'12/23 07:42', or 'n/a' without a time."""
+    stamp = pd.to_datetime(value, errors='coerce')
+    return 'n/a' if pd.isna(stamp) else f"{stamp.month}/{stamp.day} {stamp:%H:%M}"
+
+
+def _power_outage_rows(outages, region):
+    """The Controller Alarms rows of the region's power outages (alarm_processing.power_outages), each naming its signals;
+    several outages of the same signals are one row with each time."""
+    if outages is None or outages.empty:
+        return pd.DataFrame()
+    if region and region != 'All Regions':
+        outages = outages[outages['Region'] == region]
+    times = {}
+    for outage in outages.sort_values('Start', kind='stable').itertuples(index=False):
+        times.setdefault(tuple(str(name).strip() for name in outage.Signals), []).append(outage.Start)
+    rows = []
+    for signals, starts in times.items():
+        more = len(signals) - OUTAGE_SIGNALS_NAMED
+        names = list(signals[:OUTAGE_SIGNALS_NAMED]) + ([f"and {more} more"] if more > 0 else [])
+        rows.append(('\n'.join(names), POWER_OUTAGE_ALARM, '', '', '\n'.join(_day_time(start) for start in starts), []))
+    return pd.DataFrame(rows, columns=['Signal', 'Alarm', FLASH_TIME_COLUMN, '6-Week Total', 'Most Recent', 'Sparkline_Data'])
+
+
 def prepare_alarms_table(
     alarms_df,
     signals_df,
     region=None,
     max_rows=10,
     max_signals=0,
+    outages=None,
 ):
     '''Prepare controller alarm rows for a report.
 
     One row per signal and alarm type. Rows are present only for pairs that
     alarmed again on the report day; the count shown covers the trailing six
-    weeks. Signals come by their six-week total (all their rows together), the
-    most first, each signal's alarms the most first; max_signals keeps the first
-    that many signals (0: all).
+    weeks. With FlashSeconds, signals come by their time in flash that day, the
+    longest first; those with none, and all without it, by their six-week total
+    (all their rows together), the most first, each signal's alarms the same way.
+    max_signals keeps the first that many signals (0: all).
+
+    outages: alarm_processing.power_outages, one row each after the signals that
+    were in flash, over and above the limits.
     '''
+    outage_rows = _power_outage_rows(outages, region)
+    outages_only = (outage_rows, len(outage_rows))
     if alarms_df is None or alarms_df.empty:
-        return pd.DataFrame(), 0
+        return outages_only
 
     alarms = alarms_df.copy()
     alarms['DeviceId'] = alarms['DeviceId'].astype(str)
@@ -1336,11 +1389,17 @@ def prepare_alarms_table(
     if region and region != 'All Regions':
         result = result[result['Region'] == region]
     if result.empty:
-        return pd.DataFrame(), 0
+        return outages_only
 
-    total_alerts_count = len(result)
-    result = result.assign(_signal_total=result.groupby('Name')['TotalCount'].transform('sum')).sort_values(
-        ['_signal_total', 'Name', 'TotalCount', 'AlarmType'], ascending=[False, True, False, True], kind='stable')
+    total_alerts_count = len(result) + len(outage_rows)
+    timed = 'FlashSeconds' in result.columns
+    # A few seconds of flash rank nothing.
+    flash = result['FlashSeconds'].fillna(0).where(lambda s: s >= FLASH_DAY_MIN_SECONDS, 0) if timed else 0
+    result = result.assign(_flash=flash)
+    result = result.assign(_signal_flash=result.groupby('Name')['_flash'].transform('max'),
+                           _signal_total=result.groupby('Name')['TotalCount'].transform('sum')).sort_values(
+        ['_signal_flash', '_signal_total', 'Name', '_flash', 'TotalCount', 'AlarmType'],
+        ascending=[False, False, True, False, False, True], kind='stable')
     result = head_signals(result, max_signals, key='Name')
     if max_rows > 0:
         result = head_by_signal(result, max_rows, key='Name')
@@ -1348,11 +1407,17 @@ def prepare_alarms_table(
     result['Signal'] = result['Name']
     result['Alarm'] = result['AlarmType']
     result['6-Week Total'] = result['TotalCount'].astype(int)
-    result['Most Recent'] = result['LatestAlarm'].apply(_format_timestamp)
+    result['Most Recent'] = result['LatestAlarm'].apply(_day_time)
     columns = ['Signal', 'Alarm', '6-Week Total', 'Most Recent']
+    if timed and result['FlashSeconds'].notna().any():
+        result[FLASH_TIME_COLUMN] = [_flash_time_text(s, on) for s, on in zip(result['FlashSeconds'], result['StillInFlash'])]
+        columns.insert(2, FLASH_TIME_COLUMN)
     if 'DailyCounts' in result.columns:
         result['Sparkline_Data'] = result['DailyCounts']
         columns.append('Sparkline_Data')
+    if len(outage_rows):
+        in_flash = result['_signal_flash'] > 0
+        result = pd.concat([result.loc[in_flash, columns], outage_rows[columns], result.loc[~in_flash, columns]], ignore_index=True)
 
     return result[columns], total_alerts_count
 
@@ -1396,7 +1461,7 @@ def prepare_preempt_alerts_table(
 
     result['Signal'] = result['Name']
     result['Preempt'] = pd.to_numeric(result['Preempt'], errors='coerce').astype('Int64')
-    result['Type'] = result['Direction']
+    result['Type'] = result['Direction'].map(direction_label)
     result['Base/Day'] = result['BaselinePerDay'].apply(lambda value: f'{float(value):.1f}')
     result['Last 7d/Day'] = result['RecentPerDay'].apply(lambda value: f'{float(value):.1f}')
     result['Sparkline_Data'] = result['DailyCounts']

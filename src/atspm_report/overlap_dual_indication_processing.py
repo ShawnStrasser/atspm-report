@@ -23,10 +23,14 @@ OVERLAP_DUAL_INDICATION_COLUMNS = [
 
 
 # Reads the clean indications phase_conflict_processing builds (valid intervals
-# overlapping no invalid interval of their signal).
+# overlapping no invalid interval of their signal), and the greens that began in
+# their own overlap's yellow whose only invalid interval is that overlap's red
+# with no logged end (UNENDED_RED_SQL).
 CONFLICT_SQL = """
 WITH clean_timeline AS (
     SELECT * FROM clean_indications
+    UNION
+    SELECT * FROM unended_red_indications
 ),
 phase_green AS (
     SELECT
@@ -102,6 +106,26 @@ def dual_indications_frame(conflicts: pd.DataFrame) -> pd.DataFrame:
     conflicts = conflicts[conflicts["DurationSeconds"] > 0].copy()
 
     return conflicts.reindex(columns=OVERLAP_DUAL_INDICATION_COLUMNS)
+
+
+LOGGING_ERROR_NOTE = "Data logging error, can be ignored for now"
+
+
+def note_logging_errors(conflicts: pd.DataFrame, signals: Optional[pd.DataFrame], config: Optional[dict] = None) -> pd.DataFrame:
+    """conflicts with a Note on the ones known_logging_errors names: {signal code or name: [phase or overlap numbers]}, places
+    where the event log is known to miss the overlap turning green while the signal indications are correct."""
+    known = (config or {}).get("known_logging_errors") or {}
+    if conflicts is None or conflicts.empty or signals is None or not known:
+        return conflicts
+    names = signals.assign(DeviceId=signals["DeviceId"].astype(str)).drop_duplicates("DeviceId").set_index("DeviceId")["Name"].astype(str)
+
+    def is_known(device, phase):
+        name = names.get(str(device), "")
+        return any((name == key or name.split("-")[0].strip() == key) and int(phase) in numbers for key, numbers in known.items())
+
+    noted = conflicts.copy()
+    noted["Note"] = [LOGGING_ERROR_NOTE if is_known(device, phase) else "" for device, phase in zip(noted["DeviceId"], noted["Phase"])]
+    return noted
 
 
 def process_overlap_dual_indications(

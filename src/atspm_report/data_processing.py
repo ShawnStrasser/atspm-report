@@ -252,3 +252,29 @@ def region_missing_by_hour(has_data_df: TableLike, signals: TableLike, stop=None
     """, single_thread=True, t=has_data_df, sig=signals)
     hourly['TimeStamp'] = pd.to_datetime(hourly['TimeStamp'])
     return hourly
+
+
+# An hour in which a region's signals averaged this share missing or more is an outage of the region, not of a signal: the
+# daily check's limit.
+OUTAGE_HOUR_SHARE = 0.3
+
+
+def own_missing_hours(missing_hourly: pd.DataFrame, outage_hourly: pd.DataFrame, signals: pd.DataFrame) -> pd.DataFrame:
+    """missing_data_by_hour with MissingData blank (NaN) in the hours the signal's whole region was out
+    (region_missing_by_hour at OUTAGE_HOUR_SHARE or more)."""
+    if missing_hourly.empty or outage_hourly.empty:
+        return missing_hourly
+    regions = signals.assign(DeviceId=signals['DeviceId'].astype(str)).drop_duplicates('DeviceId').set_index('DeviceId')['Region']
+    out = outage_hourly.loc[outage_hourly['MissingData'] >= OUTAGE_HOUR_SHARE, ['Region', 'TimeStamp']]
+    out = pd.MultiIndex.from_frame(out.assign(Region=out['Region'].astype(str)))
+    hours = pd.MultiIndex.from_arrays([missing_hourly['DeviceId'].astype(str).map(regions).astype(str), missing_hourly['TimeStamp']])
+    return missing_hourly.assign(MissingData=missing_hourly['MissingData'].mask(hours.isin(out)))
+
+
+def without_outage_only(alerts: pd.DataFrame, missing_hourly: pd.DataFrame, own_hourly: pd.DataFrame) -> pd.DataFrame:
+    """The missing data alerts without the signals whose every missing hour was the region's (own_missing_hours)."""
+    if alerts.empty or missing_hourly.empty:
+        return alerts
+    missing, own = (frame.groupby(frame['DeviceId'].astype(str))['MissingData'].sum() for frame in (missing_hourly, own_hourly))
+    gone = missing.index[(missing > 0) & (own.reindex(missing.index).fillna(0) == 0)]
+    return alerts[~alerts['DeviceId'].astype(str).isin(gone)]

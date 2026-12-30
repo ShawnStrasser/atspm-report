@@ -1,3 +1,5 @@
+import json
+
 import pandas as pd
 
 from atspm_report.dead_detectors import carried_dead_detectors, carry_tiers
@@ -67,6 +69,8 @@ def test_carried_tier_replaces_the_triage_one_and_comes_first():
         ('dev-a', 9, SERVICE_LOST), ('dev-a', 10, SERVICE_LOST), ('dev-b', 1, OTHER_PHASES)]
     assert told.loc[0, 'Group'] == 1.0 and told.loc[0, 'HurtPhases'] == '4'
     assert told.loc[1, 'ImpactText'] == 'Ph4 got 0 greens Mon 12/7 (usually 120)'
+    # its greens are charted
+    assert json.loads(told.loc[1, 'ImpactLines']) == [{'text': told.loc[1, 'ImpactText'], 'chart': 'green', 'phases': [4]}]
 
 
 def test_phase_already_on_recall_judged_detector_and_old_alert_are_not_carried():
@@ -86,3 +90,41 @@ def test_a_detector_that_never_alerted_is_carried_only_without_need_alert():
     assert len(_case(*case, past_days_ago=3, need_alert=False, daily=19.0)) == 1              # alerted: as without it
     assert _case(*case, past_days_ago=None, need_alert=False, judged=(1,)).empty              # atspm-detector judged it
     assert _case([(1, 'GapOut', 2)], [(1, 'GapOut', 2)], [(1, 1)], past_days_ago=None, need_alert=False).empty
+
+
+def test_a_detector_told_as_a_lane_closure_is_not_carried():
+    # 01001, 2026-12-22: its lane closed, then each day's report called the quiet detectors dead.
+    days = list(pd.date_range('2026-11-16', '2026-12-07'))
+    rows = [('dev-a', 1, d, 'GapOut', 5) for d in days if d < LAST.normalize()] + [('dev-a', 1, DAY, 'GapOut', 0)]
+    info = pd.DataFrame({'DeviceId': 'dev-a', 'Detector': [1], 'Phase': [1.0], 'Function': 'Presence', 'Lanes': 1.0})
+    status = pd.DataFrame({'DeviceId': ['dev-a'], 'DetectorType': 'Vehicle', 'Detector': [2]})
+    last = pd.DataFrame({'DeviceId': ['dev-a'], 'Detector': [1], 'LastCount': LAST, 'DailyCount': 100.0})
+
+    def carried(issues, **kwargs):
+        past = pd.DataFrame([{'DeviceId': 'dev-a', 'DetectorType': 'Vehicle', 'Detector': 1, 'Issue': issue, 'Date': pd.Timestamp(day)}
+                             for issue, day in issues])
+        return list(carried_dead_detectors(past, status, info, _terminations(rows), _has_data(['dev-a'], days), last, DAY, **kwargs)['Detector'])
+
+    closed, fault, old = ('lane_closure', '2026-11-29'), ('fault', '2026-12-02'), ('lane_closure', '2026-11-20')
+    assert carried([closed]) == carried([closed], need_alert=False) == []
+    assert carried([closed, fault]) == []                                   # the fault row is what the closure left behind
+    assert carried([closed, fault], skip_lane_closures=False) == [1]
+    assert carried([fault]) == [1]                                          # a dead one stays
+    assert carried([old, fault]) == [1]                                     # it counted for days after that closure
+
+
+def test_a_holiday_is_not_compared_with_ordinary_weekdays():
+    days = list(pd.date_range('2026-12-01', '2026-12-25'))
+    day, died = pd.Timestamp('2026-12-25'), pd.Timestamp('2026-12-21 10:00')
+    info = pd.DataFrame({'DeviceId': 'dev-a', 'Detector': [1], 'Phase': [1.0], 'Function': 'Presence', 'Lanes': 1.0})
+    status = pd.DataFrame({'DeviceId': ['dev-a'], 'DetectorType': 'Vehicle', 'Detector': [2]})
+    past = pd.DataFrame({'DeviceId': ['dev-a'], 'DetectorType': 'Vehicle', 'Detector': 1, 'Issue': 'fault', 'Date': pd.Timestamp('2026-12-22')})
+    last = pd.DataFrame({'DeviceId': ['dev-a'], 'Detector': [1], 'LastCount': died, 'DailyCount': 100.0})
+
+    def carried(today, **kwargs):
+        rows = [('dev-a', 1, d, 'GapOut', 1 if d.dayofweek >= 5 else 10) for d in days if d < day] + [('dev-a', 1, day, 'GapOut', today)]
+        return carried_dead_detectors(past, status, info, _terminations(rows), _has_data(['dev-a'], days), last, day, **kwargs)
+
+    assert carried(1).empty                                                 # 24 greens, as on a weekend day
+    assert len(carried(1, holidays_as_weekends=False)) == 1
+    assert carried(0)['ImpactText'].iloc[0] == 'Ph1 got 0 greens Fri 12/25 (usually 24)'

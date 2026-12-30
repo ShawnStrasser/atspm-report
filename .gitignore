@@ -38,5 +38,7 @@ tests/test_odot_power_bi.py
 odot_debug_bundle.py
 odot_power_bi_preempt.py
 odot_power_bi_issues.py
+odot_power_bi_measures.py
 tests/test_odot_power_bi_preempt.py
 tests/test_odot_power_bi_issues.py
+tests/test_odot_power_bi_measures.py

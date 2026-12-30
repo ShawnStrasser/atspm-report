@@ -413,3 +413,79 @@ def test_bus_marks_add_normal_buses_from_check_ins():
     marks = bus_marks(calls, pd.concat([events, other_input]), 'A', 1, '2026-11-27', '2026-11-28')
     assert marks['Kind'].tolist() == [BUS_RAN_PREEMPT, BUS_INTERRUPTED, BUS_NORMAL, BUS_NORMAL]
     assert marks['Time'].iloc[2] == t + pd.Timedelta(hours=2)
+
+
+def _timed_out_events(device, preempt, days, end, into=30.0, held=200.0):
+    """One call a day on each of days before end, the controller timing it out `into` seconds in (110), off at `held`."""
+    rows = []
+    for k in range(days):
+        t = end - pd.Timedelta(days=k + 1) + pd.Timedelta(hours=9)
+        rows += [(device, t, 102, preempt), (device, t + pd.Timedelta(seconds=into), 110, preempt),
+                 (device, t + pd.Timedelta(seconds=held), 104, preempt)]
+    return pd.DataFrame(rows, columns=['DeviceId', 'TimeStamp', 'EventId', 'Parameter'])
+
+
+def test_timed_out_needs_three_of_the_last_seven_days():
+    from atspm_report.preempt_cascade import DIRECTION_TIMED_OUT, build_timed_out_alerts
+    end = DAY + pd.Timedelta(days=1)
+    events = pd.concat([_timed_out_events('dev-a', 5, 3, end), _timed_out_events('dev-b', 1, 2, end)], ignore_index=True)
+    alerts = build_timed_out_alerts(events, DAY)
+    assert alerts[['DeviceId', 'Preempt', 'Direction']].values.tolist() == [['dev-a', 5, DIRECTION_TIMED_OUT]]
+    assert alerts['Note'].iloc[0] == 'Preempt call terminated due to max presence 3 times in 7 days, 30 s into a typical 200 s call.'
+    assert alerts['ChartSeries'].iloc[0] == [['dev-a', 5]] and [into for _, into in alerts['CutOffs'].iloc[0]] == [30.0] * 3
+    assert build_timed_out_alerts(None, DAY).empty
+
+
+def test_timed_out_is_on_by_default_and_not_reported_when_off():
+    end = pd.Timestamp.today().normalize()
+    calls, events = _mixed(end)
+    events = pd.concat([pd.DataFrame(events, columns=['DeviceId', 'TimeStamp', 'EventId', 'Parameter']),
+                        _timed_out_events('dev-a', 5, 4, end + pd.Timedelta(days=1))], ignore_index=True)
+    config = {'verbosity': 0, 'preempt_rail_numbers': RAIL, 'signal_focus_signals': 0}
+    off = ReportGenerator({**config, 'preempt_timed_out_enabled': False}).generate(
+        signals=SIGNALS, timeline=_timeline(calls), preempt_events=events)
+    assert 'Timed Out' not in set(off['alerts']['preempts']['Direction'])
+    assert ReportGenerator(config).config['preempt_timed_out_enabled'] is True
+    result = ReportGenerator(config).generate(signals=SIGNALS, timeline=_timeline(calls), preempt_events=events)
+    alerts = result['alerts']['preempts']
+    row = alerts[alerts['Direction'] == 'Timed Out']
+    assert row[['Preempt', 'Class']].values.tolist() == [[5, SECTION_RAIL]]
+
+
+def _rail_call(again=4, clearance=True):
+    """Three days of a rail call at 16:28:49 whose call terminated at 16:29:16 (110), and the report day's greens: phase 8
+    during track clearance and `again` times more before the call ended at 16:35:06, phase 4 in between."""
+    events, on = [], DAY + pd.Timedelta('16:28:49')
+    for k in range(3):
+        t = on - pd.Timedelta(days=k)
+        events += [('dev-a', t, 102, 5), ('dev-a', t, 105, 5), ('dev-a', t + pd.Timedelta(seconds=27), 110, 5),
+                   ('dev-a', t + pd.Timedelta(seconds=377), 104, 5)]
+        events += [('dev-a', t + pd.Timedelta(seconds=5), 106, 5)] if clearance else []
+    greens = [(8, 4, 42), (4, 60, 80), (4, 130, 150)] + [(8, 114 + 70 * k, 134 + 70 * k) for k in range(again)] + [(8, 400, 430)]
+    timeline = pd.DataFrame([('dev-a', 'Green', phase, on + pd.Timedelta(seconds=a), on + pd.Timedelta(seconds=b)) for phase, a, b in greens],
+                            columns=['DeviceId', 'EventClass', 'EventValue', 'StartTime', 'EndTime'])
+    return pd.DataFrame(events, columns=['DeviceId', 'TimeStamp', 'EventId', 'Parameter']), timeline
+
+
+@pytest.mark.parametrize('again, clearance, told', [
+    (4, True, ' On {day} phase 8 turned green again 4 times with the preempt call still on.'),
+    (1, True, ' On {day} phase 8 turned green again 1 time with the preempt call still on.'),
+    (0, True, ''),          # the track phase stayed red
+    (4, False, '')])        # no track clearance in the events: the track phase is not known
+def test_the_track_phase_turning_green_again_is_told(again, clearance, told):
+    from atspm_report.preempt_cascade import add_track_greens, build_timed_out_alerts
+    events, timeline = _rail_call(again, clearance)
+    alerts = add_track_greens(build_timed_out_alerts(events, DAY), events, timeline, DAY)
+    assert alerts['Note'].tolist() == ['Preempt call terminated due to max presence 3 times in 7 days, 27 s into a typical 377 s call.'
+                                       + told.format(day=f'{DAY.month}/{DAY.day}')]
+
+
+def test_max_presence_in_the_table_and_on_the_chart():
+    from types import SimpleNamespace
+    from atspm_report.preempt_cascade import build_timed_out_alerts
+    from atspm_report.table_generation import prepare_preempt_alerts_table
+    from atspm_report.visualization import _problem_text
+    alerts = build_timed_out_alerts(_rail_call()[0], DAY).assign(BaselinePerDay=1.0, RecentPerDay=1.0, DailyCounts=[[1, 1]])
+    assert prepare_preempt_alerts_table(alerts, SIGNALS)[0]['Type'].tolist() == ['Max Presence']
+    row = SimpleNamespace(**alerts.iloc[0].to_dict())
+    assert _problem_text(row, 'dev-a', {}) == 'P5: terminated due to max presence 3 times in 7 days, 27 s into a typical 377 s call'

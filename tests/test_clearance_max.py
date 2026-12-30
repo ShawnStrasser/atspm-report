@@ -22,8 +22,8 @@ def _timeline(durations, event_class='Yellow', event_value=2, device_id='1'):
     })
 
 
-def test_off_by_default_and_output_unchanged():
-    assert ReportGenerator({})._set_defaults({})['clearance_max_enabled'] is False
+def test_on_by_default_and_output_unchanged_when_off():
+    assert ReportGenerator({})._set_defaults({})['clearance_max_enabled'] is True
     assert process_clearance_intervals(_timeline([6.5] * 20)).empty
     alerts = process_clearance_intervals(_timeline([4.0] * 19 + [4.5]))
     assert list(alerts.columns) == CLEARANCE_ALERT_COLUMNS
@@ -51,6 +51,12 @@ def test_red_judged_on_its_usual_value_not_single_intervals():
 
 def test_overlaps_are_not_judged():
     assert process_clearance_intervals(_timeline([6.5] * 20, event_class='Overlap Red'), ON).empty
+
+
+def test_too_few_intervals_are_no_timing():
+    # judged on CLEARANCE_MAX_MIN_SAMPLES (10) or more of its intervals in the day
+    assert process_clearance_intervals(_timeline([6.5] * 9), ON).empty
+    assert len(process_clearance_intervals(_timeline([6.5] * 10), ON)) == 1
 
 
 def test_maximums_are_configurable():
@@ -89,9 +95,9 @@ def test_generate_tells_it_then_holds_it_back_as_ongoing():
     signals = pd.DataFrame([{'DeviceId': 'c1', 'Name': 'Clearance Signal', 'Region': 'R1'}])
     now = datetime(2026, 12, 8, 12, 0, 0, 200000)
     timeline = pd.DataFrame({
-        'DeviceId': ['c1'] * 6, 'StartTime': [now - timedelta(minutes=i) for i in range(6)],
-        'EndTime': [now - timedelta(minutes=i) + timedelta(seconds=6.5) for i in range(6)],
-        'Duration': [6.5] * 6, 'IsValid': [True] * 6, 'EventClass': ['Yellow'] * 6, 'EventValue': [2] * 6,
+        'DeviceId': ['c1'] * 12, 'StartTime': [now - timedelta(minutes=i) for i in range(12)],
+        'EndTime': [now - timedelta(minutes=i) + timedelta(seconds=6.5) for i in range(12)],
+        'Duration': [6.5] * 12, 'IsValid': [True] * 12, 'EventClass': ['Yellow'] * 12, 'EventValue': [2] * 12,
     })
     first = _generate(timeline, signals, {})
     told = first['alerts']['clearance_intervals']
