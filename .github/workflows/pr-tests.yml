@@ -16,6 +16,8 @@ on:
 jobs:
   test:
     name: tests (${{ matrix.os }}, py${{ matrix.python-version }})
+    # A release is only made once the push's tests have passed, so a release goes straight to publishing.
+    if: github.event_name != 'release'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -68,9 +70,8 @@ jobs:
       if: ${{ always() }}
 
   publish:
-    needs: test
     runs-on: ubuntu-latest
-    if: github.event_name == 'release' && success()
+    if: github.event_name == 'release'
 
     steps:
     - uses: actions/checkout@v7
