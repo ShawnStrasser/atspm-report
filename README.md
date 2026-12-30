@@ -104,7 +104,7 @@ Everything is judged from the 15-minute tables, by hour from 7:00 to 19:00 on ea
 
 | Table | Listed when |
 |---|---|
-| Premature Gap-Out | 15% of its gap-outs end in a split failure, 20 or more a day, overall and on 3 of the days (20+ gap-outs each). Failed gap-outs come from `split_failures`' `Gap_Out_Failures`; without it, a bin's split failures, at most its gap-outs, count in the share the gap-outs have of its greens |
+| Premature Gap-Out | 15% of its gap-outs end in a split failure, 20 or more a day, overall and on 3 of the days (20+ gap-outs each). From atspm's own count (`split_failures` with `Gap_Outs` and `Gap_Out_Failures`), never estimated: a signal is judged once every judged day has the count, and without the columns nothing is told |
 | Maxing Out despite Low Demand | Not coordinated or on recall, no ped service, runs to its limit on half its greens, occupancy under 40%, split failures under 2%; its barrier partner under the same limits |
 | Max Recall despite Detection | On recall, not coordinated, occupancy above 0 and under 40%, split failures under 2%, its partner under the same limits. A signal whose every measured phase is on recall (fixed time with detection) goes last |
 | Needs More Green | Runs to its limit on half its greens with 20% split failures while a phase with spare (split failures under 2%, occupancy under 50%) can give it time: its own ring and side, any phase in a single ring, or across the barrier when every ring serving that side has one. The table names them |

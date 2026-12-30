@@ -31,13 +31,13 @@ def tables(rule=light, phases=PHASES, days=DAYS):
                     for measure, key in (('GapOut', 'gap'), ('MaxOut', 'mx'), ('ForceOff', 'fo')):
                         if b[key]:
                             term.append((ts, DEVICE, phase, measure, b[key]))
-                    sf.append((ts, DEVICE, phase, b['green'], b['gor'], 0.1, b['sf'], b['cycles']))
+                    sf.append((ts, DEVICE, phase, b['green'], b['gor'], 0.1, b['sf'], b['cycles'], b['gap'], b.get('failed', min(b['sf'], b['gap']))))
                     ped.append((ts, DEVICE, phase, b['ped']))
                     counts.append((ts, DEVICE, 10 + phase, b['veh']))
                 coord.append((ts, DEVICE, cl))
     return dict(
         split_failures=pd.DataFrame(sf, columns=['TimeStamp', 'DeviceId', 'Phase', 'Green_Time', 'Green_Occupancy',
-                                                 'Red_Occupancy', 'Split_Failure', 'Cycles']),
+                                                 'Red_Occupancy', 'Split_Failure', 'Cycles', 'Gap_Outs', 'Gap_Out_Failures']),
         terminations=pd.DataFrame(term, columns=['TimeStamp', 'DeviceId', 'Phase', 'PerformanceMeasure', 'Total']),
         pedestrian=pd.DataFrame(ped, columns=['TimeStamp', 'DeviceId', 'Phase', 'PedServices']),
         coordination_agg=pd.DataFrame(coord, columns=['TimeStamp', 'DeviceId', 'CycleLength']),
@@ -152,15 +152,21 @@ def test_premature_gap_out_from_bins():
     assert data['phases']['4']['sfgo'][0] == pytest.approx(100 / 6, abs=0.1)
 
 
-def test_premature_shares_split_failures_by_gap_outs():
-    def mixed_4(day, phase, hour):
+def test_premature_is_never_estimated_and_waits_for_the_count_on_every_judged_day():
+    def mixed_4(day, phase, hour, failed=0):
         b = light(day, phase, hour)
         if phase == 4:
-            b.update(gap=3, mx=3, sf=2)     # half the greens gapped out: half the failures count at a gap-out
+            b.update(gap=3, mx=3, sf=2, failed=failed)      # two failures a bin, none of them a gap-out
         return b
-    row = run(mixed_4)
-    row = row[row['Check'] == ti.PREMATURE].iloc[0]
-    assert '33 % of its gap-outs' in row['Detail']
+    assert found(run(mixed_4), ti.PREMATURE) == []
+    data = tables(lambda *a: mixed_4(*a, failed=2))
+    judge = lambda sf: found(ti.build_insight_alerts(report_day=REPORT_DAY, signals=SIGNALS, detectors=DETECTORS,
+                                                     **{**data, 'split_failures': sf}), ti.PREMATURE)
+    sf = data['split_failures']
+    assert judge(sf) == [4]
+    counted = ['Gap_Outs', 'Gap_Out_Failures']
+    assert judge(sf.assign(**{k: sf[k].where(sf['TimeStamp'].dt.normalize() != DAYS[-1]) for k in counted})) == []   # one day without
+    assert judge(sf.drop(columns=counted)) == []
 
 
 def test_faulted_hours_are_left_out():

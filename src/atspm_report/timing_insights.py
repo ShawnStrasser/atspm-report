@@ -4,10 +4,11 @@ user on the gap timing work list).
 Six checks, each its own table at the bottom of the report:
 
   Premature Gap-Out           the phase gaps out with a split failure: the gap time is too short or the detection is not
-                              working. The failed gap-outs are atspm's Gap_Out_Failures; a bin without them counts its
-                              split failures (at most its gap-outs) in the share its gap-outs have of its greens. Listed when PREMATURE_SHARE of its gap-outs end in a split failure over the judged days
-                              and on PREMATURE_DAYS of them (each with PREMATURE_MIN_GAPOUTS gap-outs or more), and
-                              PREMATURE_PER_DAY or more of them a day.
+                              working. From atspm's own count of the greens that gapped out and of those that failed
+                              (split_failures Gap_Outs, Gap_Out_Failures), never estimated: a signal is judged once every
+                              one of its judged days has the count. Listed when PREMATURE_SHARE of its gap-outs end in a
+                              split failure over the judged days and on PREMATURE_DAYS of them (each with
+                              PREMATURE_MIN_GAPOUTS gap-outs or more), and PREMATURE_PER_DAY or more of them a day.
   Maxing Out despite Low Demand  the phase runs to its limit without the traffic for it.
   Max Recall despite Detection  the phase is on max recall although its detection works and the traffic is light.
   Needs More Green            the phase runs to its limit with split failures while phases that can give it time have
@@ -323,11 +324,7 @@ def _hours_sql(has_pattern: bool) -> list:
                   CAST(s.TimeStamp AS DATE) AS day, hour(s.TimeStamp) AS hr, s.Green_Time AS green, s.Green_Occupancy AS gor,
                   s.Split_Failure AS sf, s.Cycles AS cyc, coalesce(t.gap, 0) AS gap, coalesce(t.mx, 0) AS mx,
                   coalesce(t.fo, 0) AS fo, coalesce(p.ped, 0) AS ped, NOT coalesce(c.coord, FALSE) AS free,
-                  -- a green that ended by a gap-out and those of them that failed: atspm's own count where the signal logs its
-                  -- gap-outs, else the failures in the share its gap-outs have of its greens
-                  CASE WHEN s.Gap_Outs > 0 THEN s.Gap_Outs ELSE coalesce(t.gap, 0) END AS go,
-                  CASE WHEN s.Gap_Outs > 0 THEN s.Gap_Out_Failures
-                       ELSE least(s.Split_Failure, coalesce(t.gap, 0)) * t.gap / nullif(t.gap + t.mx + t.fo, 0) END AS sf_go,
+                  s.Gap_Outs AS go, s.Gap_Out_Failures AS sf_go,      -- atspm's count; NULL where it did not count them
                   CASE WHEN logged.DeviceId IS NULL THEN s.Phase IN {measure_inputs.USUAL_COORDINATED} ELSE k.Phase IS NOT NULL END AS coph
            FROM sf_in s
            LEFT JOIN tb t ON t.DeviceId = CAST(s.DeviceId AS VARCHAR) AND t.Phase = s.Phase AND t.ts = s.TimeStamp
@@ -524,10 +521,12 @@ def _green_use(split_failures, terminations, judged, devices, pedestrian, coordi
             flags.append(found.assign(Check=check))
         premature = con.execute(f"""
             WITH d AS (SELECT DeviceId, Phase, day, sum(go) AS n, sum(sf_go) AS k FROM s GROUP BY ALL),
-            nd AS (SELECT DeviceId, count(*) AS nd FROM judged GROUP BY ALL)
+            nd AS (SELECT DeviceId, count(*) AS nd FROM judged GROUP BY ALL),
+            -- a signal with a judged day atspm did not count the gap-outs of waits until all its days have the count
+            uncounted AS (SELECT DeviceId FROM (SELECT DeviceId, day, count(go) AS n FROM s GROUP BY ALL) WHERE n = 0)
             SELECT DeviceId, Phase, count(*) FILTER (WHERE n >= {PREMATURE_MIN_GAPOUTS} AND k / n >= {PREMATURE_SHARE}) AS days_seen,
                    sum(k) AS k, sum(n) AS n
-            FROM d JOIN nd USING (DeviceId) GROUP BY DeviceId, Phase
+            FROM d JOIN nd USING (DeviceId) WHERE DeviceId NOT IN (SELECT DeviceId FROM uncounted) GROUP BY DeviceId, Phase
             HAVING sum(k) / nullif(sum(n), 0) >= {PREMATURE_SHARE} AND sum(k) >= {PREMATURE_PER_DAY} * any_value(nd)
                AND count(*) FILTER (WHERE n >= {PREMATURE_MIN_GAPOUTS} AND k / n >= {PREMATURE_SHARE}) >= {PREMATURE_DAYS}""").df()
         donors = con.execute("SELECT DeviceId, Phase, donors FROM s2 WHERE needs_green").df()
