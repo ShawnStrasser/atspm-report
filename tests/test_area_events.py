@@ -2,11 +2,12 @@
 
 import pandas as pd
 
-from atspm_report.area_events import area_events, area_lines, fold_area_events, mark_signal_events
+from atspm_report.area_events import area_event_spans, area_events, area_lines, area_rows, fold_area_events, mark_signal_events
 from atspm_report.atspm_detector_health import AREA_EVENT, listed_alerts, signal_wide_rows
 from atspm_report.detector_triage import DATA_ONLY, OTHER_PHASES, SERVICE_LOST
 from atspm_report.signal_focus import collect_problems
 from atspm_report.table_generation import prepare_atspm_detector_health_table
+from atspm_report.visualization import create_area_event_plot
 
 DAY = pd.Timestamp('2026-12-27')
 # A to C within a few miles of each other, D 60 miles off.
@@ -105,3 +106,19 @@ def test_five_detectors_on_two_phases_or_four_keep_their_rows():
         marked = mark_signal_events(alerts_of(findings), findings, info)
         assert 'SignalEvent' not in marked or marked['SignalEvent'].isna().all()
         assert len(signal_wide_rows(marked)) == len(zones)
+
+
+def test_each_area_event_line_has_a_chart_with_a_row_per_detector():
+    findings = pd.DataFrame(fog() + [finding('A', 1, '27 09:50', '27 20:00'), finding('A', 9, '27 07:10', '27 09:40', 'silent')])
+    charts = area_event_spans(findings, SIGNALS)
+    assert [event for event, _ in area_rows(fold_area_events(alerts_of(pd.DataFrame(fog())), pd.DataFrame(fog()), SIGNALS), SIGNALS)] == list(charts)
+    (event, spans), = charts.values()
+    assert len(spans) == 10 and set(spans['Signal']) == {'08001', '08002', '08003'}
+    assert spans['End'].max() == event['end'] + pd.Timedelta(hours=2)                    # cut at the chart's edge
+    axes = create_area_event_plot(event, spans).axes[0]
+    assert [label.get_text() for label in axes.get_yticklabels()] == ['Det 1', 'Det 2', 'Det 3'] * 3
+    # Many detectors: thin rows, named by signal.
+    many = fog(zones=range(1, 21))
+    axes = create_area_event_plot(*next(iter(area_event_spans(pd.DataFrame(many), SIGNALS).values()))).axes[0]
+    assert [label.get_text() for label in axes.get_yticklabels()] == ['08001', '08002', '08003'] and len(axes.patches) == 60
+    assert area_event_spans(pd.DataFrame(fog('AB')), SIGNALS) == {}

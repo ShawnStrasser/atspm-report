@@ -136,6 +136,10 @@ def _named(zones: dict, names: dict) -> str:
     return ', '.join(f"{name} ({count})" for name, count in found)
 
 
+def _event_key(event: dict) -> str:
+    return f"{event['start']:%Y-%m-%d %H} {min(event['zones'])}"
+
+
 def _names(signals: pd.DataFrame) -> dict:
     from .coordination_check import signal_number
     return {str(device): signal_number(name) for device, name in zip(signals['DeviceId'], signals['Name'])}
@@ -159,7 +163,7 @@ def _fold(alerts: pd.DataFrame, events: list, labels, text, names: dict) -> pd.D
             if (detector in event['zones'].get(device, ())
                     and _part_of(out.at[index, 'Periods'], labels, [(event['start'], event['end'])])):
                 out.at[index, 'Status'] = out.at[index, 'Issue'] = AREA_EVENT
-                out.at[index, 'AreaEvent'] = f"{event['start']:%Y-%m-%d %H} {min(event['zones'])}"
+                out.at[index, 'AreaEvent'] = _event_key(event)
                 folded.append(index)
         if folded:
             harmed = (sorted({names.get(d, d) for d in out.loc[folded, 'DeviceId'][out.loc[folded, 'Tier'].eq(OTHER_PHASES)].astype(str)})
@@ -225,11 +229,34 @@ def _timed(periods) -> list:
     return [period for period in periods or [] if period.get('what') not in WHOLE_WINDOW_LABELS and period.get('what') != 'spiky counts']
 
 
+def area_event_spans(findings: pd.DataFrame, signals: pd.DataFrame) -> dict:
+    """{AreaEvent: (event, spans)} for the events' charts. spans: Signal, Detector, Start, End of the times each detector of the
+    event was stuck on, within MARGIN of the event's hours."""
+    if findings is None or findings.empty:
+        return {}
+    names, charts = _names(signals), {}
+    for event in area_events(findings, signals):
+        first, last = event['start'] - MARGIN, event['end'] + MARGIN
+        f = findings[(findings['DetectorType'] == VEHICLE) & findings['Label'].isin(STUCK_LABELS) & (findings['Confidence'] >= MIN_CONFIDENCE)
+                     & (findings['Start'] < last) & (findings['End'] > first)]
+        f = f[[int(detector) in event['zones'].get(str(device), ()) for device, detector in zip(f['DeviceId'], f['Detector'])]]
+        charts[_event_key(event)] = event, pd.DataFrame({
+            'Signal': f['DeviceId'].astype(str).map(lambda device: names.get(device, device)), 'Detector': f['Detector'].astype(int),
+            'Start': f['Start'].clip(lower=first), 'End': f['End'].clip(upper=last)}).sort_values(['Signal', 'Detector', 'Start'], ignore_index=True)
+    return charts
+
+
 def area_lines(alerts: Optional[pd.DataFrame], signals: pd.DataFrame, region: Optional[str] = None) -> list:
     """The lines of the events a report tells: those with a signal of its region, in time order."""
+    return [text for _, text in area_rows(alerts, signals, region)]
+
+
+def area_rows(alerts: Optional[pd.DataFrame], signals: pd.DataFrame, region: Optional[str] = None) -> list:
+    """area_lines with each event's key: [(AreaEvent, line)]."""
     if alerts is None or alerts.empty or 'AreaText' not in alerts.columns:
         return []
     rows = alerts[(alerts['Status'] == AREA_EVENT) & alerts['AreaText'].notna()]
     if region and region != 'All Regions':
         rows = rows[rows['DeviceId'].astype(str).isin(signals.loc[signals['Region'] == region, 'DeviceId'].astype(str))]
-    return rows.drop_duplicates('AreaEvent').sort_values('AreaEvent')['AreaText'].tolist()
+    rows = rows.drop_duplicates('AreaEvent').sort_values('AreaEvent')
+    return list(zip(rows['AreaEvent'], rows['AreaText']))

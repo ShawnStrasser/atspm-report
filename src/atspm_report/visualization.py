@@ -1056,6 +1056,61 @@ BUS_MARK_STYLE = {BUS_NORMAL: ('#8c8c8c', 'normal bus priority'), BUS_RAN_PREEMP
                   BUS_INTERRUPTED: ('#FF7F00', 'priority interrupted')}
 
 
+STUCK_COLOR = '#c0392b'
+
+
+def create_area_event_plot(event: dict, spans: 'pd.DataFrame', data_end=None) -> Figure:
+    """An area event's chart: one row per detector, the signals one below the other, a bar while the detector was stuck on, so it
+    shows that they went on together (user, 2026-12-31). An event of many detectors has thin rows named by signal only."""
+    rows = spans[['Signal', 'Detector']].drop_duplicates().reset_index(drop=True)
+    row_h = min(0.22, max(0.05, 6.5 / max(len(rows), 1)))
+    named = row_h >= 0.15
+    signals = rows['Signal'].drop_duplicates().tolist()
+    gap = max(0.6, 0.12 / row_h) if named else max(1.0, 0.17 / row_h - rows.groupby('Signal').size().min())
+    place, middle, edges, y = {}, {}, [], 0.0
+    for signal in signals:
+        detectors = rows.loc[rows['Signal'] == signal, 'Detector'].tolist()
+        for k, detector in enumerate(detectors):
+            place[(signal, detector)] = y + k
+        middle[signal] = y + (len(detectors) - 1) / 2
+        y += len(detectors) + gap
+        edges.append(y - gap / 2 - 0.5)
+    bottom = y - gap - 0.5
+
+    first, last = event['start'] - pd.Timedelta(hours=2), event['end'] + pd.Timedelta(hours=2)
+    if data_end is not None:
+        last = max(min(last, pd.Timestamp(data_end)), event['end'])
+    width, left, right, header, foot = 7.2, 1.35 if named else 0.75, 0.25, 0.72, 0.35
+    plot_h = max(row_h * (bottom + 0.5), 0.6)
+    height = header + plot_h + foot
+    fig = new_figure((width, height))
+    ax = fig.add_axes([left / width, foot / height, (width - left - right) / width, plot_h / height])
+    for edge in edges[:-1]:
+        ax.axhline(edge, color='#cccccc', lw=0.8, zorder=1)
+    at = [place[key] for key in zip(spans['Signal'], spans['Detector'])]
+    begin = mdates.date2num(spans['Start'])
+    ax.barh(at, mdates.date2num(spans['End'].clip(upper=last)) - begin, left=begin, height=0.72, color=STUCK_COLOR, zorder=3)
+    ax.set_xlim(mdates.date2num(first), mdates.date2num(last))
+    ax.set_ylim(bottom, -0.5)
+    _format_time_axis(ax, pd.Series([first + pd.Timedelta(minutes=1), last]))
+    ax.set_yticks(list(place.values()) if named else list(middle.values()),
+                  [f'Det {detector}' for _, detector in place] if named else signals, fontsize=9)
+    if named:
+        for signal in signals:
+            fig.text(0.1 / width, (foot + plot_h * (bottom - middle[signal]) / (bottom + 0.5)) / height, signal, fontsize=10,
+                     fontweight='bold', va='center')
+    ax.grid(True, axis='x', color='#e6e6e6', lw=0.7)
+    ax.set_axisbelow(True)
+    ax.tick_params(length=0, labelsize=9)
+    for side in ('top', 'right', 'left'):
+        ax.spines[side].set_visible(False)
+    fig.text(0.1 / width, 1 - 0.08 / height, 'Detectors Stuck On Together', fontsize=12, fontweight='bold', va='top')
+    fig.legend(handles=[Line2D([], [], color=STUCK_COLOR, lw=6, label='Detector stuck on')], loc='lower left', frameon=False, fontsize=9,
+               bbox_to_anchor=(left / width, (height - header + 0.06) / height), borderaxespad=0, borderpad=0, handlelength=1.6)
+    fig.report_own_proportions = True
+    return fig
+
+
 def _draw_bus_grid(group, calls, events, history, names, report_day, recent_days):
     """A TSP alert's chart: one row per day of the alert's week, time of day across, one mark per bus (user, 2026-12-02),
     so the buses that ran as preempts or had priority interrupted stand among the normal ones. A day the signal

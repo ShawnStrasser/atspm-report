@@ -21,7 +21,7 @@ from .data_processing import (
 from .statistical_analysis import (
     cusum, alert, add_sustained_alerts, drain_maxout_alerts, SUSTAINED_GAP_DAYS, MAXOUT_ALERT_DEFAULTS, MAXOUT_DRAIN_DEFAULTS, DEFAULT_ALERT_RECENCY_DAYS,
 )
-from .visualization import create_atspm_detector_health_plots, create_device_plots, create_phase_skip_plots, create_preempt_plots
+from .visualization import create_area_event_plot, create_atspm_detector_health_plots, create_device_plots, create_phase_skip_plots, create_preempt_plots
 from .focus_overview import (
     BASELINE_DAYS as OVERVIEW_BASELINE_DAYS,
     DELAY as OVERVIEW_DELAY,
@@ -123,7 +123,7 @@ from .phase_conflict_processing import (
 from .detector_triage import (
     WEEKEND_HISTORY_DAYS, attach_triage, false_call_days, rank_detectors, same_fault_days, silent_ped_phases, usual_detector_counts,
 )
-from .area_events import fold_area_events, mark_signal_events
+from .area_events import area_event_spans, area_rows, fold_area_events, mark_signal_events
 from .dead_detectors import carried_dead_detectors, carry_tiers
 from .signal_focus import (
     ALARMS as FOCUS_ALARMS,
@@ -1763,6 +1763,7 @@ class ReportGenerator:
         # The atspm-detector health check judged each detector and ped button before
         # it got here; this adds its minutes to the running totals, picks the ones
         # to report and dates them to the report day.
+        area_charts = {}
         atspm_window = None
         if today_so_far:
             atspm_detector_findings = None
@@ -1838,6 +1839,7 @@ class ReportGenerator:
                 health_findings = atspm_findings_frame(_to_pandas(atspm_detector_findings))
                 if self.config['area_event_line_enabled']:
                     atspm_alerts = fold_area_events(atspm_alerts, health_findings, signals)
+                    area_charts = area_event_spans(health_findings, signals)
                 if self.config['signal_event_row_enabled']:
                     atspm_alerts = mark_signal_events(atspm_alerts, health_findings, atspm_info)
             new_alerts[ATSPM_DETECTOR_HEALTH] = atspm_alerts
@@ -2330,6 +2332,9 @@ class ReportGenerator:
             return create_atspm_detector_health_plots(chosen, signals, figures or max(num_figures - 1, 1), presses, window=atspm_window,
                                                       kind='ped', exclude=focus_hidden, ped_services=ped_services,
                                                       ped_inputs=ped_inputs_table, ped_cycles=ped_cycles)
+        told_events = {event for event, _ in area_rows(final_alerts.get(ATSPM_DETECTOR_HEALTH), signals)}
+        area_event_figures = {event: create_area_event_plot(*chart, data_end=atspm_window[1] if atspm_window else None)
+                              for event, chart in area_charts.items() if event in told_events}
         atspm_detector_health_figures = {
             'fault': atspm_figures('fault', 'fault'),
             # Lane closures and timing plans are information: fewer charts.
@@ -2385,6 +2390,7 @@ class ReportGenerator:
             atspm_ped_expected=atspm_ped_expected,
             table_row_limits=self.config['table_row_limits'],
             atspm_detector_health_figures=atspm_detector_health_figures,
+            area_event_figures=area_event_figures,
             ongoing_atspm_detector_health_figures=ongoing_atspm_detector_health_figures,
             ongoing_atspm_ped_figures=ongoing_atspm_ped_figures,
             ongoing_alerts=ongoing_alerts,

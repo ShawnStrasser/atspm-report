@@ -44,7 +44,7 @@ from .coordination_check import (
 )
 from .signal_focus import SECTION_TITLE as SIGNAL_FOCUS_TITLE, SERVICE_ROW as FOCUS_SERVICE_ROW, SERVED_LESS_ROW as FOCUS_SERVED_LESS_ROW, CHART_DELAY as FOCUS_CHART_DELAY
 from .detector_triage import URGENT_COLOUR
-from .area_events import area_lines
+from .area_events import area_rows
 from . import measure_checks, measure_section, timing_insights
 from .utils import log_message
 
@@ -677,6 +677,7 @@ def _generate_pdf_report(
         ongoing_preempt_figures: Optional[List[tuple[plt.Figure, str]]] = None,
         atspm_detector_health_figures: Optional[Dict[str, List[tuple[plt.Figure, str]]]] = None,
         ongoing_atspm_detector_health_figures: Optional[List[tuple[plt.Figure, str]]] = None,
+        area_event_figures: Optional[Dict[str, plt.Figure]] = None,
         ongoing_atspm_ped_figures: Optional[List[tuple[plt.Figure, str]]] = None,
         signal_focus: Optional[Dict[str, pd.DataFrame]] = None,
         signal_focus_figures: Optional[Dict[str, list]] = None,
@@ -757,6 +758,7 @@ def _generate_pdf_report(
         ongoing_preempt_figures: The same for ongoing preempt alerts
         atspm_detector_health_figures: 'fault', 'closure' and 'plan' -> (figure, region) charts of the
             detector health faults, lane closures and timing plans
+        area_event_figures: AreaEvent -> its chart, printed right below the event's line
         ongoing_atspm_detector_health_figures: The same for ongoing detector health faults
         signal_focus: Report -> its rows from build_signal_focus. Each report's rows lead it, and its other tables
             leave those signals out
@@ -1413,9 +1415,9 @@ def _generate_pdf_report(
             return parts
 
         atspm_chart = dict(height=None, width=7.5*inch)
-        region_area_lines = area_lines(atspm_detector_health_df, signals_df, region)
+        region_area_rows = area_rows(atspm_detector_health_df, signals_df, region)
         region_replaced_lines = replaced_lines(atspm_detector_health_df, signals_df, region)
-        if region_area_lines or region_replaced_lines or not (region_atspm_fault_rows.empty and region_atspm_closure_rows.empty and region_atspm_plan_rows.empty):
+        if region_area_rows or region_replaced_lines or not (region_atspm_fault_rows.empty and region_atspm_closure_rows.empty and region_atspm_plan_rows.empty):
             fault_table = []
             if not region_atspm_fault_rows.empty:
                 fault_table = create_reportlab_table(
@@ -1453,11 +1455,15 @@ def _generate_pdf_report(
                 content.extend(_delay_note(_tells_delay(region_atspm_fault_rows), styles))
                 content.append(Spacer(1, 0.3*inch))
                 content.extend(_chart_flowables(region_atspm_health_figures.get('fault', []), **atspm_chart))
-            for title, lines in ((AREA_EVENT_TITLE, region_area_lines), (REPLACED_TITLE, region_replaced_lines)):
+            for title, lines in ((AREA_EVENT_TITLE, region_area_rows), (REPLACED_TITLE, [(None, line) for line in region_replaced_lines])):
                 if lines:
-                    content.append(Paragraph(title, styles['SubsectionHeading']))
-                    content.append(Spacer(1, 0.1*inch))
-                    content.extend(Paragraph(escape(line), styles['Normal']) for line in lines)
+                    heading = [Paragraph(title, styles['SubsectionHeading']), Spacer(1, 0.1*inch)]
+                    for event, line in lines:
+                        figure = (area_event_figures or {}).get(event)
+                        # The heading stays with the first line, and a line with its chart.
+                        content.append(KeepTogether(heading + [Paragraph(escape(line), styles['Normal'])] + (
+                            [Spacer(1, 0.08*inch), MatplotlibFigure(figure, height=None), Spacer(1, 0.1*inch)] if figure is not None else [])))
+                        heading = []
                     content.append(Spacer(1, 0.3*inch))
             for rows, total, title, key, limit in (
                     (region_atspm_closure_rows, total_atspm_closures, 'Lane Closures', 'closure', closure_limit),
