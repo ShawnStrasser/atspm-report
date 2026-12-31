@@ -13,7 +13,8 @@ Expected Input Schema (phase_wait table):
 Expected Input Schema (coordination_agg table - for cycle length):
     - TimeStamp (DATETIME): Bin start time (15-minute bins)
     - DeviceId (INTEGER or TEXT): Unique identifier for the controller
-    - ActualCycleLength (FLOAT): Actual cycle length in seconds
+    - ActualCycleLength (FLOAT): Measured cycle length in seconds, when available
+    - CycleLength (FLOAT): Programmed cycle length in seconds, zero when running free
 """
 
 import pandas as pd
@@ -48,7 +49,7 @@ def process_phase_wait_data(
 
     Args:
         phase_wait: DataFrame or DuckDB relation with columns TimeStamp, DeviceId, Phase, AvgPhaseWait, MaxPhaseWait, TotalSkips
-        coordination_agg: Optional DataFrame or DuckDB relation with columns TimeStamp, DeviceId, ActualCycleLength
+        coordination_agg: Optional DataFrame or DuckDB relation with TimeStamp, DeviceId and a measured or programmed cycle
                          Used to plot cycle length as a step function (15-minute bins)
 
     Returns:
@@ -101,7 +102,7 @@ def _extract_cycle_length(coordination_agg: Optional[TableLike]) -> pd.DataFrame
     Extract cycle length data from coordination_agg.
 
     Args:
-        coordination_agg: DataFrame or DuckDB relation with TimeStamp, DeviceId, ActualCycleLength columns
+        coordination_agg: DataFrame or DuckDB relation with TimeStamp, DeviceId and ActualCycleLength or CycleLength
 
     Returns:
         DataFrame with DeviceId, TimeStamp, CycleLength, IsAssumed columns
@@ -109,20 +110,23 @@ def _extract_cycle_length(coordination_agg: Optional[TableLike]) -> pd.DataFrame
     if coordination_agg is None or (isinstance(coordination_agg, pd.DataFrame) and coordination_agg.empty):
         return _empty(COORDINATION_COLUMNS)
 
-    # Check if ActualCycleLength column exists
-    if 'ActualCycleLength' not in columns(coordination_agg):
+    present = columns(coordination_agg)
+    if 'ActualCycleLength' not in present and 'CycleLength' not in present:
         return _empty(COORDINATION_COLUMNS)
 
     # A programmed cycle of zero (CycleLength) means the signal was running free: there is no cycle to draw, and the
     # line breaks (user, 2026-12-09). atspm before 2026-12-09 carried the last coordinated actual cycle through free
     # running (2B085 on 12-08 showed 88 s all morning), so ActualCycleLength alone cannot tell.
-    free = "CycleLength = 0" if 'CycleLength' in columns(coordination_agg) else "FALSE"
+    actual = "CAST(ActualCycleLength AS DOUBLE)" if 'ActualCycleLength' in present else "NULL::DOUBLE"
+    programmed = "CAST(CycleLength AS DOUBLE)" if 'CycleLength' in present else "NULL::DOUBLE"
     return run_sql(f"""
         SELECT
             CAST(DeviceId AS VARCHAR) AS DeviceId,
             CAST(TimeStamp AS TIMESTAMP) AS TimeStamp,
-            CASE WHEN {free} THEN NULL ELSE CAST(ActualCycleLength AS DOUBLE) END AS CycleLength,
-            {free} OR ActualCycleLength <= 0 AS IsAssumed
+            CASE WHEN {programmed} = 0 THEN NULL
+                 WHEN {actual} > 0 THEN {actual}
+                 WHEN {programmed} > 0 THEN {programmed} END AS CycleLength,
+            COALESCE({programmed} = 0, FALSE) OR COALESCE({actual} <= 0, TRUE) AS IsAssumed
         FROM t
         ORDER BY 1, 2
     """, t=coordination_agg)
