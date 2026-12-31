@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Phase skip charts use the programmed cycle when a controller does not report a positive measured cycle. A programmed cycle of zero still breaks the line for free running (#8).
+
 ### Added
 
 - **Known data logging errors** (`known_logging_errors`, `{}` by default): an overlap dual indication at a signal and phase listed there gets the note "Data logging error, can be ignored for now" and does not count in Signal Focus.

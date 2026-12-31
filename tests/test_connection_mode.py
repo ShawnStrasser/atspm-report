@@ -12,6 +12,7 @@ matplotlib.use('Agg')
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'src'))
 
 from atspm_report import ReportGenerator, connection  # noqa: E402
+from atspm_report.phase_skip_processing import process_phase_wait_data  # noqa: E402
 
 DATA = Path(__file__).parent / 'data'
 CONFIG = {'historical_window_days': 21, 'alert_flagging_days': 7, 'figures_per_device': 1, 'verbosity': 0}
@@ -45,6 +46,32 @@ def test_the_inputs_are_read_from_atspms_tables():
     # with as_of, today's rows come too (only for the Today column)
     with_today = connection.load_inputs(con, report_day, signals=signals, config=CONFIG, as_of=latest + pd.Timedelta(hours=6))
     assert pd.to_datetime(with_today['has_data']['TimeStamp']).max() >= latest
+
+
+def test_phase_skip_cycles_without_measured_timing_columns():
+    with duckdb.connect() as con:
+        con.execute("""CREATE TABLE coordination_agg AS
+                       SELECT TIMESTAMP '2026-12-01 08:00' AS TimeStamp,
+                              'A' AS DeviceId, 1 AS Pattern, 90 AS CycleLength""")
+        signals = pd.DataFrame({'DeviceId': ['A'], 'Name': ['A'], 'Region': ['test']})
+        inputs = connection.load_inputs(con, pd.Timestamp('2026-12-01'), signals=signals, config=CONFIG)
+        assert inputs['coordination_agg']['ActualCycleLength'].tolist() == [90]
+
+
+def test_phase_skip_cycles_prefer_measured_then_programmed_and_leave_free_bins_blank():
+    stamps = pd.date_range('2026-12-01 08:00', periods=4, freq='15min')
+    waits = pd.DataFrame({'TimeStamp': stamps, 'DeviceId': 'A', 'Phase': 2, 'AvgPhaseWait': 10.0,
+                          'MaxPhaseWait': 60.0, 'TotalSkips': 1})
+    programmed = pd.DataFrame({'TimeStamp': stamps, 'DeviceId': 'A', 'CycleLength': [90, 95, 100, 0]})
+    _, _, cycles = process_phase_wait_data(waits, programmed)
+    assert cycles['CycleLength'].iloc[:3].tolist() == [90, 95, 100]
+    assert pd.isna(cycles['CycleLength'].iloc[3])
+
+    measured = programmed.assign(ActualCycleLength=[88, 0, None, 88])
+    _, _, cycles = process_phase_wait_data(waits, duckdb.from_df(measured))
+    assert cycles['CycleLength'].iloc[:3].tolist() == [88, 95, 100]
+    assert pd.isna(cycles['CycleLength'].iloc[3])
+    assert cycles['IsAssumed'].tolist() == [False, True, True, True]
 
 
 def test_a_report_run_saves_its_state_and_an_analytics_run_does_not():

@@ -173,10 +173,13 @@ def load_inputs(con, report_date, *, signals: pd.DataFrame, config: Optional[dic
     data['phase_wait'] = _frame(con, f'SELECT TimeStamp, DeviceId, Phase, AvgPhaseWait, MaxPhaseWait, TotalSkips, {long_waits} '
                                      f'FROM "{t["phase_wait"]}" WHERE TimeStamp >= ? AND TimeStamp < ? ORDER BY TimeStamp',
                                 [skip_start, end], timezone)
-    # CoordPhases from atspm that writes the coordinated phases of each bin
+    # Some controllers report the programmed cycle but no measured timing.
+    # Selecting a missing column would make _frame discard the whole table.
+    timing = ', '.join(name if _has_column(con, t['coordination_agg'], name) else f'NULL AS {name}'
+                       for name in ('Pattern', 'CycleLength', 'ActualCycleLength', 'ActualOffset'))
     coord_phases = ', CoordPhases' if _has_column(con, t['coordination_agg'], 'CoordPhases') else ''
     data['coordination_agg'] = _cycle_lengths(_frame(
-        con, f'SELECT TimeStamp, DeviceId, Pattern, CycleLength, ActualCycleLength, ActualOffset{coord_phases} FROM "{t["coordination_agg"]}" '
+        con, f'SELECT TimeStamp, DeviceId, {timing}{coord_phases} FROM "{t["coordination_agg"]}" '
              'WHERE TimeStamp >= ? AND TimeStamp < ? ORDER BY TimeStamp', [skip_start, end], timezone))
     classes = ', '.join('?' * len(TIMELINE_HISTORY_CLASSES))
     data['timeline'] = _frame(
